@@ -181,7 +181,7 @@ pub fn is_path_inside(path: str, dir: str) -> bool {
 priv fn is_system_watch_root(norm: str) -> bool {
     match norm {
         "" | "/" | "/proc" | "/sys" | "/dev" | "/etc" | "/usr" | "/var" | "/tmp" | "/run" |
-        "/System" | "/Library" => true
+        "/System" | "/Library" | "/private/tmp" | "/private/var" | "/private/etc" => true
         _ => {
             let lower = ascii_lower_str(norm).replace("\\", "/")
             if lower.len() == 2 && lower.byte(1) == ':' { return true }

@@ -211,7 +211,11 @@ test "LocalBotApiManager detects premature exit quickly with redacted stderr" {
         let temp_dir = td.join("temp")?
         std.sys.Fs.make_dir_all(data_dir)?
         std.sys.Fs.make_dir_all(temp_dir)?
-        // Use a harmless exiting binary (`/bin/false`) to verify premature-exit detection.
+        // Use a harmless exiting binary (`/bin/false` on Linux, `/usr/bin/false` on macOS) to verify premature-exit detection.
+        let exiting_bin = match std.os.target() {
+            .MacOs => "/usr/bin/false"
+            _ => "/bin/false"
+        }
         let cfg = ServerConfig {
             api_id: 12345
             api_hash: std.Redacted.new("0123456789abcdef0123456789abcdef")
@@ -219,7 +223,7 @@ test "LocalBotApiManager detects premature exit quickly with redacted stderr" {
             port: 0
             data_dir
             temp_dir
-            server_binary: .Some("/bin/false")
+            server_binary: .Some(exiting_bin)
             startup_timeout_ms: 5_000
             shutdown_timeout_ms: 1_000
         }
