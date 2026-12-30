@@ -1,0 +1,197 @@
+namespace tgcloud
+
+test "check_local_server_ready recognizes Telegram 404 JSON envelope only" {
+    let ep = LocalEndpoint.loopback(18081)?
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/", 404, r#"{"ok":false,"error_code":404,"description":"Not Found"}"#)
+        assert check_local_server_ready(ep, 500)
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/", 404, "<html>not telegram</html>")
+        assert !check_local_server_ready(ep, 500)
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Get, .Exact("/"), http.RequestError.Connect { detail: "refused" })
+        assert !check_local_server_ready(ep, 500)
+    }
+}
+
+test "get_me parses BotUser and scrubs token on 401" {
+    let ep = LocalEndpoint.loopback(18081)?
+    let token = std.Redacted.new("111222:FAKE-BOT-TOKEN-ABC")
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/bot111222:FAKE-BOT-TOKEN-ABC/getMe",
+            200,
+            r#"{"ok":true,"result":{"id":111222,"is_bot":true,"first_name":"TGCloud","username":"tgcloud_bot"}}"#,
+        )
+        let bot = get_me(ep, token, 1_000)?
+        assert bot.id == 111222
+        assert bot.is_bot
+        assert bot.username == .Some("tgcloud_bot")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(
+            "/bot111222:FAKE-BOT-TOKEN-ABC/getMe",
+            401,
+            r#"{"ok":false,"error_code":401,"description":"Unauthorized for 111222:FAKE-BOT-TOKEN-ABC"}"#,
+        )
+        let res = try get_me(ep, token, 1_000)
+        assert res.is_err()
+        if res is .Err(err) {
+            assert !err.is_retryable()
+            let text = "$err"
+            assert !text.contains("FAKE-BOT-TOKEN-ABC")
+            assert err is .Unauthorized { .. }
+        }
+    }
+}
+
+test "verify_channel accepts admin with can_post_messages and rejects missing permission" {
+    let ep = LocalEndpoint.loopback(18081)?
+    let token = std.Redacted.new("111222:FAKE-BOT-TOKEN-XYZ")
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/bot111222:FAKE-BOT-TOKEN-XYZ/getChat",
+            200,
+            r#"{"ok":true,"result":{"id":-100555,"title":"Backups","type":"channel"}}"#,
+        )
+        http.ClientStubCtrl.on_post(
+            "/bot111222:FAKE-BOT-TOKEN-XYZ/getChatMember",
+            200,
+            r#"{"ok":true,"result":{"status":"administrator","can_post_messages":true}}"#,
+        )
+        let info = verify_channel(ep, token, 111222, "-100555", 1_000)?
+        assert info.id == -100555
+        assert info.chat_type == "channel"
+        assert info.can_post_messages
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post(
+            "/bot111222:FAKE-BOT-TOKEN-XYZ/getChat",
+            200,
+            r#"{"ok":true,"result":{"id":-100555,"title":"Backups","type":"channel"}}"#,
+        )
+        http.ClientStubCtrl.on_post(
+            "/bot111222:FAKE-BOT-TOKEN-XYZ/getChatMember",
+            200,
+            r#"{"ok":true,"result":{"status":"administrator","can_post_messages":false}}"#,
+        )
+        let denied = try verify_channel(ep, token, 111222, "-100555", 1_000)
+        assert denied.is_err()
+        if denied is .Err(err) {
+            assert err is .Forbidden { .. }
+            assert !err.is_retryable()
+        }
+    }
+}
+
+test "send_document_local sends file:// URI JSON and parses message metadata" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-api-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let file_path = td.join("my report.txt")?
+        std.sys.Fs.write(file_path, std.bytes.of_str("backup payload"))?
+
+        let ep = LocalEndpoint.loopback(18081)?
+        let token = std.Redacted.new("111222:FAKE-UPLOAD-TOKEN")
+        http.ClientStubCtrl.on_post(
+            "/bot111222:FAKE-UPLOAD-TOKEN/sendDocument",
+            200,
+            r#"{"ok":true,"result":{"message_id":42,"date":1700000000,"chat":{"id":-100555,"type":"channel"},"document":{"file_id":"fid_1","file_unique_id":"fuid_1","file_name":"my report.txt","file_size":14}}}"#,
+        )
+        let req = SendDocumentRequest {
+            chat_id: "-100555"
+            file_path: file_path.clone()
+        }
+        let sent = send_document_local(ep, token, req, 5_000)?
+        assert sent.message_id == 42
+        assert sent.chat_id == -100555
+        assert sent.file_id == .Some("fid_1")
+        assert sent.file_unique_id == .Some("fuid_1")
+
+        let recorded = http.ClientStubCtrl.requests()
+        assert recorded.len() == 1
+        assert recorded[0].url == "http://127.0.0.1:18081/bot111222:FAKE-UPLOAD-TOKEN/sendDocument"
+        match recorded[0].body {
+            http.ClientBody.Json { data } => {
+                assert data.contains("file://")
+                assert data.contains("my%20report.txt")
+            }
+            _ => assert false
+        }
+
+        let missing = try send_document_local(
+            ep,
+            token,
+            SendDocumentRequest { chat_id: "-100555", file_path: td.join("does-not-exist.txt")? },
+            5_000,
+        )
+        assert missing.is_err()
+        if missing is .Err(err) {
+            assert err is .FileNotFound { .. }
+            assert !err.is_retryable()
+        }
+    }
+}
+
+test "execute_with_retry retries 429 honoring retry_after and never retries 401" {
+    provide { std.sys.Clock.Fixed } {
+        let policy = RetryPolicy {
+            max_retries: 3
+            base_delay_ms: 10
+            max_delay_ms: 100
+            request_timeout_ms: 1_000
+        }
+        let calls: u64 = 0
+        let ok_res = execute_with_retry(policy, 7) { attempt =>
+            calls += 1
+            if attempt < 2 {
+                Result<u64, BotApiError>.Err(BotApiError.RateLimited {
+                    retry_after_secs: 2
+                    description: "Too Many Requests"
+                })
+            } else {
+                Result<u64, BotApiError>.Ok(99)
+            }
+        }
+        assert ok_res == .Ok(99)
+        assert calls == 3
+
+        let auth_calls: u64 = 0
+        let auth_res = execute_with_retry(policy, 7) { _ =>
+            auth_calls += 1
+            Result<u64, BotApiError>.Err(BotApiError.Unauthorized { description: "bad token" })
+        }
+        assert auth_res.is_err()
+        assert auth_calls == 1
+    }
+}
+
+test "error classification extracts parameters.retry_after and detects invalid JSON" {
+    let ep = LocalEndpoint.loopback(18081)?
+    let token = std.Redacted.new("111222:FAKE-JSON-TOKEN")
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/bot111222:FAKE-JSON-TOKEN/getMe",
+            429,
+            r#"{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":17}}"#,
+        )
+        let rl = try get_me(ep, token, 1_000)
+        assert rl == .Err(BotApiError.RateLimited {
+            retry_after_secs: 17
+            description: "Too Many Requests"
+        })
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/bot111222:FAKE-JSON-TOKEN/getMe", 200, "{truncated")
+        let bad = try get_me(ep, token, 1_000)
+        assert bad.is_err()
+        if bad is .Err(err) {
+            assert err is .InvalidResponse { .. }
+        }
+    }
+}

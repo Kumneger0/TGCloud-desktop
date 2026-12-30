@@ -1,0 +1,98 @@
+namespace tgcloud
+
+test "run_pending_uploads_on_endpoint completes upload and deduplicates on rerun" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let td = std.r#test.TempDir.with_prefix("tgcloud-backup-")?
+            defer std.r#test.TempDir.close_quiet(move td)
+
+            let f1 = td.join("archive.tar")?
+            std.sys.Fs.write(f1, std.bytes.of_str("tar-bytes"))?
+            let store = BackupStore.open(td.join("state.json")?)?
+            let _ = store.enqueue_file("-10099", f1)?
+
+            let ep = LocalEndpoint.loopback(18082)?
+            let token = std.Redacted.new("111222:FAKE-BACKUP-TOKEN")
+            http.ClientStubCtrl.on_post(
+                "/bot111222:FAKE-BACKUP-TOKEN/sendDocument",
+                200,
+                r#"{"ok":true,"result":{"message_id":9001,"date":1700000002,"chat":{"id":-10099,"type":"channel"},"document":{"file_id":"fid9","file_unique_id":"fuid9","file_name":"archive.tar","file_size":9}}}"#,
+            )
+            let policy = RetryPolicy { max_retries: 2, base_delay_ms: 5, max_delay_ms: 50, request_timeout_ms: 2_000 }
+            let report1 = run_pending_uploads_on_endpoint(ep, mut store, token, policy, 1)?
+            assert report1.completed == 1
+            assert report1.failed == 0
+            assert http.ClientStubCtrl.request_count() == 1
+
+            let s = store.summary()
+            assert s.completed == 1
+
+            // Re-running with nothing due issues zero additional HTTP requests.
+            let report2 = run_pending_uploads_on_endpoint(ep, mut store, token, policy, 1)?
+            assert report2.completed == 0
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "run_pending_uploads_on_endpoint fails permanently on 403 and detects deleted files" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let td = std.r#test.TempDir.with_prefix("tgcloud-fail-")?
+            defer std.r#test.TempDir.close_quiet(move td)
+
+            let f_ok = td.join("forbidden.bin")?
+            let f_gone = td.join("vanished.bin")?
+            std.sys.Fs.write(f_ok, std.bytes.of_str("secret-doc"))?
+            std.sys.Fs.write(f_gone, std.bytes.of_str("will-vanish"))?
+
+            let store = BackupStore.open(td.join("state.json")?)?
+            let _ = store.enqueue_file("-10099", f_ok)?
+            let _ = store.enqueue_file("-10099", f_gone)?
+            std.sys.Fs.remove(f_gone)?
+
+            let ep = LocalEndpoint.loopback(18082)?
+            let token = std.Redacted.new("111222:FAKE-PERM-TOKEN")
+            http.ClientStubCtrl.on_post(
+                "/bot111222:FAKE-PERM-TOKEN/sendDocument",
+                403,
+                r#"{"ok":false,"error_code":403,"description":"Forbidden: bot is not a member of the channel chat"}"#,
+            )
+            let policy = RetryPolicy { max_retries: 4, base_delay_ms: 5, max_delay_ms: 50, request_timeout_ms: 2_000 }
+            let report = run_pending_uploads_on_endpoint(ep, mut store, token, policy, 1)?
+            assert report.completed == 0
+            assert report.failed == 2
+            // Permanent 403 must be attempted only once (never retried).
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "run_pending_uploads_on_endpoint leaves exhausted 502 job RetryPending" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let td = std.r#test.TempDir.with_prefix("tgcloud-retry-")?
+            defer std.r#test.TempDir.close_quiet(move td)
+
+            let f = td.join("transient.bin")?
+            std.sys.Fs.write(f, std.bytes.of_str("retry-me"))?
+            let store = BackupStore.open(td.join("state.json")?)?
+            let _ = store.enqueue_file("-10099", f)?
+
+            let ep = LocalEndpoint.loopback(18082)?
+            let token = std.Redacted.new("111222:FAKE-RETRY-TOKEN")
+            http.ClientStubCtrl.on_post(
+                "/bot111222:FAKE-RETRY-TOKEN/sendDocument",
+                502,
+                r#"{"ok":false,"error_code":502,"description":"Bad Gateway"}"#,
+            )
+            let policy = RetryPolicy { max_retries: 2, base_delay_ms: 1, max_delay_ms: 5, request_timeout_ms: 2_000 }
+            let report = run_pending_uploads_on_endpoint(ep, mut store, token, policy, 1)?
+            assert report.completed == 0
+            assert report.failed == 0
+            assert report.retry_pending == 1
+            // Initial attempt + 2 bounded retries = 3 requests.
+            assert http.ClientStubCtrl.request_count() == 3
+        }
+    }
+}

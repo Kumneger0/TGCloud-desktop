@@ -1,0 +1,15 @@
+# Build and vendored binaries
+.build/
+vendor/telegram-bot-api/
+target/
+tgcloud
+
+# Local Bot API server state and logs
+*.binlog
+*.lock.pid
+.tgcloud/
+
+# Secrets and local environment overrides
+.env
+.env.local
+config.local.toml

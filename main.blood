@@ -1,0 +1,281 @@
+namespace tgcloud
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let text = """
+        TGCloud - Linux desktop backup client using Telegram's Local Bot API server
+
+        Usage:
+          tgcloud                     Launch the native Linux desktop GUI window
+          tgcloud gui                 Launch the native Linux desktop GUI window
+          tgcloud status              Check bundled Local Bot API binary and job queue summary
+          tgcloud verify              Start Local Bot API server, verify bot token & channel, stop
+          tgcloud backup <file>...    Enqueue files and upload them via the Local Bot API server
+          tgcloud jobs                List persisted backup jobs and Telegram message IDs
+          tgcloud --help              Show this help text
+
+        Configuration (environment variables, optional .env or config.toml):
+          TELEGRAM_API_ID             Numeric Telegram API ID from https://my.telegram.org
+          TELEGRAM_API_HASH           Telegram API hash from https://my.telegram.org
+          TGCLOUD_BOT_TOKEN           Bot token from @BotFather (never logged)
+          TGCLOUD_CHANNEL_ID          Private target channel ID (e.g. -100...)
+          TGCLOUD_DATA_DIR            Persistent server state directory
+          TGCLOUD_TEMP_DIR            Ephemeral HTTP temp directory (cleaned on shutdown)
+          TGCLOUD_PORT                Local loopback port (default: 0, auto-allocated)
+          TGCLOUD_BOT_API_BIN         Optional override path to telegram-bot-api binary
+          TGCLOUD_STATE_FILE          Optional override path to backup-jobs.json
+
+        The Local Bot API server binds strictly to 127.0.0.1 and never falls back to api.telegram.org.
+        """
+    std.sys.Stdio.write_out("$text\n") ?? ()
+}
+
+priv fn cmd_status() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let bin_line = try {
+        let path = resolve_server_binary(.None)?
+        let ver = verify_server_binary(path)?
+        "server binary: $path ($ver)\n"
+    } catch {
+        err => "server binary: unavailable ($err)\n"
+    }
+    std.sys.Stdio.write_out(bin_line) ?? ()
+
+    let cfg = load_app_config(.Some("config.toml"), .Some(".env")) catch {
+        err => {
+            std.sys.Stdio.write_out("config: incomplete ($err)\n") ?? ()
+            return 0
+        }
+    }
+    std.sys.Stdio.write_out("data_dir: ${cfg.server.data_dir}\n") ?? ()
+    std.sys.Stdio.write_out("state_file: ${cfg.state_file}\n") ?? ()
+    let store = BackupStore.open(cfg.state_file) catch {
+        err => {
+            std.sys.Stdio.eprintln("failed to open job store: $err")
+            return 1
+        }
+    }
+    let s = store.summary()
+    std.sys.Stdio.write_out("jobs: queued=${s.queued} running=${s.running} retry_pending=${s.retry_pending} completed=${s.completed} failed=${s.failed}\n") ?? ()
+    0
+}
+
+priv fn cmd_verify() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.Log } {
+    let cfg = load_app_config(.Some("config.toml"), .Some(".env")) catch {
+        err => {
+            std.sys.Stdio.eprintln("configuration error: $err")
+            return 1
+        }
+    }
+    let shutdown_ms = cfg.server.shutdown_timeout_ms
+    let manager = LocalBotApiManager.new(move cfg.server)
+    defer manager.close(shutdown_ms)
+
+    let ep = manager.start() catch {
+        err => {
+            std.sys.Stdio.eprintln("failed to start Local Bot API server: $err")
+            return 1
+        }
+    }
+    let bot = get_me(ep, cfg.bot_token, 15_000) catch {
+        err => {
+            std.sys.Stdio.eprintln("getMe failed: $err")
+            return 1
+        }
+    }
+    let channel = verify_channel(ep, cfg.bot_token, bot.id, cfg.channel_id, 15_000) catch {
+        err => {
+            std.sys.Stdio.eprintln("channel verification failed: $err")
+            return 1
+        }
+    }
+    let bot_name = bot.username ?? bot.first_name
+    std.sys.Stdio.write_out("verified local server at ${ep.base_url()}\n") ?? ()
+    std.sys.Stdio.write_out("verified bot: $bot_name (id=${bot.id})\n") ?? ()
+    std.sys.Stdio.write_out("verified channel: id=${channel.id} type=${channel.chat_type} status=${channel.bot_status} can_post=${channel.can_post_messages}\n") ?? ()
+    0
+}
+
+priv fn cmd_jobs() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let cfg = load_app_config(.Some("config.toml"), .Some(".env")) catch {
+        err => {
+            std.sys.Stdio.eprintln("configuration error: $err")
+            return 1
+        }
+    }
+    let store = BackupStore.open(cfg.state_file) catch {
+        err => {
+            std.sys.Stdio.eprintln("failed to open job store: $err")
+            return 1
+        }
+    }
+    let jobs = store.jobs_view()
+    if jobs.len() == 0 {
+        std.sys.Stdio.write_out("no backup jobs recorded\n") ?? ()
+        return 0
+    }
+    for j in jobs {
+        let msg = if j.telegram_message_id is .Some(mid) { "msg=$mid" } else { "msg=-" }
+        std.sys.Stdio.write_out("${j.id} ${j.status} $msg attempts=${j.attempt_count} ${j.file_name}\n") ?? ()
+    }
+    0
+}
+
+priv struct CliError {
+    message: str
+}
+
+priv fn enqueue_summary(
+    mut store: BackupStore,
+    chat_id: str,
+    path: str,
+) -> EnqueueOutcome needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+    store.enqueue_file(chat_id, path) catch {
+        StateError.Io { message } | StateError.CorruptState { message } => fail CliError { message }
+        StateError.JobNotFound { job_id } => fail CliError { message: "job not found: $job_id" }
+        BotApiError.FileNotFound { path } => fail CliError { message: "file not found: $path" }
+        BotApiError.FileTooLarge { path, size, max_size } => fail CliError { message: "file too large: $path ($size > $max_size bytes)" }
+        BotApiError.FileChangedDuringUpload { path } => fail CliError { message: "file changed while reading: $path" }
+        BotApiError.BadRequest { description } => fail CliError { message: description }
+        BotApiError.Io { message } => fail CliError { message }
+        _ => fail CliError { message: "unexpected Bot API error while reading '$path'" }
+    }
+}
+
+priv fn run_batch_summary(
+    move manager: LocalBotApiManager,
+    mut store: BackupStore,
+    cfg: AppConfig,
+    shutdown_ms: u64,
+) -> BatchReport needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } fails { ManagerError, BotApiError, StateError } {
+    defer manager.close(shutdown_ms)
+    run_backup_batch(mut manager, mut store, cfg, 1)?
+}
+
+pub fn format_batch_error(
+    move manager: LocalBotApiManager,
+    mut store: BackupStore,
+    cfg: AppConfig,
+) -> BatchReport needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } fails { CliError } {
+    let shutdown_ms = cfg.server.shutdown_timeout_ms
+    run_batch_summary(move manager, mut store, cfg, shutdown_ms) catch {
+        ManagerError.Config { detail } => fail CliError { message: "server config error: $detail" }
+        ManagerError.BinaryNotFound { searched } => fail CliError { message: "server binary not found (searched: $searched)" }
+        ManagerError.BinaryNotExecutable { path } => fail CliError { message: "server binary not executable: $path" }
+        ManagerError.UnsupportedPlatform { detail } => fail CliError { message: "unsupported platform: $detail" }
+        ManagerError.PortInUse { port } => fail CliError { message: "port already in use: $port" }
+        ManagerError.AlreadyLocked { lock_path, holder_pid } => fail CliError { message: "data dir locked ($lock_path, pid=$holder_pid)" }
+        ManagerError.SpawnFailed { message } => fail CliError { message: "spawn failed: $message" }
+        ManagerError.PrematureExit { exit_summary, stderr_redacted } => fail CliError { message: "server exited early ($exit_summary): $stderr_redacted" }
+        ManagerError.StartupTimeout { timeout_ms, stderr_redacted } => fail CliError { message: "server startup timed out after ${timeout_ms}ms: $stderr_redacted" }
+        ManagerError.NotRunning => fail CliError { message: "server not running" }
+        ManagerError.Io { message } => fail CliError { message: "server IO error: $message" }
+        BotApiError.Unauthorized { description } => fail CliError { message: "unauthorized bot token: $description" }
+        BotApiError.Forbidden { description } => fail CliError { message: "forbidden (check channel permissions): $description" }
+        BotApiError.BadRequest { description } => fail CliError { message: "bad request: $description" }
+        BotApiError.NotFound { description } => fail CliError { message: "not found: $description" }
+        BotApiError.RateLimited { retry_after_secs, description } => fail CliError { message: "rate limited (${retry_after_secs}s): $description" }
+        BotApiError.ServerError { status, description } => fail CliError { message: "server error ($status): $description" }
+        BotApiError.HttpStatus { status, description } => fail CliError { message: "HTTP $status: $description" }
+        BotApiError.ConnectionFailed { detail } => fail CliError { message: "connection failed: $detail" }
+        BotApiError.Timeout { detail } => fail CliError { message: "timeout: $detail" }
+        BotApiError.InvalidResponse { detail } => fail CliError { message: "invalid response: $detail" }
+        BotApiError.DisallowedEndpoint { message } => fail CliError { message }
+        BotApiError.FileNotFound { path } => fail CliError { message: "file not found: $path" }
+        BotApiError.FileTooLarge { path, size, max_size } => fail CliError { message: "file too large: $path ($size > $max_size bytes)" }
+        BotApiError.FileChangedDuringUpload { path } => fail CliError { message: "file changed: $path" }
+        BotApiError.ServerExited { detail } => fail CliError { message: "server exited: $detail" }
+        BotApiError.Io { message } => fail CliError { message: "API IO error: $message" }
+        StateError.Io { message } | StateError.CorruptState { message } => fail CliError { message: "state error: $message" }
+        StateError.JobNotFound { job_id } => fail CliError { message: "job not found: $job_id" }
+    }
+}
+
+priv fn cmd_backup(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.Log } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln("backup requires at least one file path")
+        return 2
+    }
+    let cfg = load_app_config(.Some("config.toml"), .Some(".env")) catch {
+        err => {
+            std.sys.Stdio.eprintln("configuration error: $err")
+            return 1
+        }
+    }
+    let store = BackupStore.open(cfg.state_file) catch {
+        err => {
+            std.sys.Stdio.eprintln("failed to open job store: $err")
+            return 1
+        }
+    }
+    for path in args {
+        let outcome = enqueue_summary(mut store, cfg.channel_id, path) catch {
+            CliError { message } => {
+                std.sys.Stdio.eprintln("failed to enqueue '$path': $message")
+                return 1
+            }
+        }
+        match outcome {
+            .Queued { job_id } => std.sys.Stdio.write_out("queued $job_id: $path\n") ?? ()
+            .AlreadyQueued { job_id } => std.sys.Stdio.write_out("already queued $job_id: $path\n") ?? ()
+            .Deduplicated { existing_job_id, telegram_message_id } => std.sys.Stdio.write_out("deduplicated ($existing_job_id, msg=$telegram_message_id): $path\n") ?? ()
+        }
+    }
+    if store.due_job_ids(std.sys.Clock.now()).len() == 0 {
+        std.sys.Stdio.write_out("no pending uploads to send\n") ?? ()
+        return 0
+    }
+    let server_cfg = ServerConfig {
+        api_id: cfg.server.api_id
+        api_hash: cfg.server.api_hash.clone()
+        bind_host: cfg.server.bind_host.clone()
+        port: cfg.server.port
+        data_dir: cfg.server.data_dir.clone()
+        temp_dir: cfg.server.temp_dir.clone()
+        server_binary: cfg.server.server_binary.clone()
+        startup_timeout_ms: cfg.server.startup_timeout_ms
+        shutdown_timeout_ms: cfg.server.shutdown_timeout_ms
+        verbosity: cfg.server.verbosity
+    }
+    let manager = LocalBotApiManager.new(move server_cfg)
+    let report = format_batch_error(move manager, mut store, cfg) catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("backup failed: $message")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("batch complete: completed=${report.completed} deduplicated=${report.deduplicated} retry_pending=${report.retry_pending} failed=${report.failed}\n") ?? ()
+    if report.failed > 0 { 1 } else { 0 }
+}
+
+/// TGCloud entry point: launches the native Linux desktop GUI with no args (or `gui`),
+/// or dispatches CLI subcommands.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host
+        std.Log.Null
+        http.DnsLookup
+        http.ClientFetch(local_http_fetch_config())
+        log.Stderr(log.Stderr.Config { format: .Text, min_level: .Info })
+    } {
+        let args = std.os.args()
+        if args.len() == 0 || args[0] == "gui" {
+            return provide { ui.WindowHost } {
+                run_desktop_gui()
+            }
+        }
+        match args[0] {
+            "--help" | "-h" | "help" => {
+                print_usage()
+                0
+            }
+            "status" => cmd_status()
+            "verify" => cmd_verify()
+            "jobs" => cmd_jobs()
+            "backup" => cmd_backup(args.view_of()[1..])
+            other => {
+                std.sys.Stdio.eprintln("unknown command '$other'")
+                print_usage()
+                2
+            }
+        }
+    }
+}

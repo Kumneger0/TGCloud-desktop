@@ -1,0 +1,600 @@
+namespace tgcloud
+
+/// Transport policy for talking to the loopback Local Bot API server.
+/// `http.Client.Live` defaults to fail-closed (`allow_http: false`, `allow_private_ips: false`),
+/// so callers talking to `http://127.0.0.1:<port>` provide `http.ClientFetch(local_http_fetch_config())`.
+pub fn local_http_fetch_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig {
+        allow_http: true
+        allow_private_ips: true
+    }
+}
+
+/// Verified Telegram bot identity returned by `getMe`.
+@derive(Eq, Show)
+pub struct BotUser {
+    pub id: i64
+    pub is_bot: bool
+    pub first_name: str
+    pub username: Option<str>
+}
+
+/// Verified target channel metadata and bot posting permission.
+@derive(Eq, Show)
+pub struct ChannelInfo {
+    pub id: i64
+    pub title: Option<str>
+    pub chat_type: str
+    pub bot_status: str
+    pub can_post_messages: bool
+}
+
+/// Parameters for uploading a local file via the Local Bot API server's `file://` URI mode.
+@derive(Eq, Show)
+pub struct SendDocumentRequest {
+    pub chat_id: str
+    pub file_path: str
+    pub caption: Option<str> = .None
+    pub disable_content_type_detection: bool = true
+}
+
+/// Confirmed metadata returned by `sendDocument`.
+@derive(Eq, Show)
+pub struct SentDocument {
+    pub message_id: i64
+    pub chat_id: i64
+    pub date: u64
+    pub file_id: Option<str>
+    pub file_unique_id: Option<str>
+    pub file_name: Option<str>
+    pub file_size: Option<u64>
+}
+
+/// Confirmed metadata returned by `sendMessage`.
+@derive(Copy, Eq, Show)
+pub struct SentMessage {
+    pub message_id: i64
+    pub chat_id: i64
+    pub date: u64
+}
+
+/// Bounded retry/backoff configuration for Telegram API calls.
+@derive(Copy, Eq, Show)
+pub struct RetryPolicy {
+    pub max_retries: u64 = 5
+    pub base_delay_ms: u64 = 250
+    pub max_delay_ms: u64 = 30_000
+    pub request_timeout_ms: u64 = 120_000
+}
+
+/// Structured Bot API and transport errors with secrets redacted.
+@derive(Eq, Show)
+pub enum BotApiError {
+    DisallowedEndpoint { message: str }
+    Unauthorized { description: str }
+    Forbidden { description: str }
+    BadRequest { description: str }
+    NotFound { description: str }
+    RateLimited { retry_after_secs: u64, description: str }
+    ServerError { status: u16, description: str }
+    HttpStatus { status: u16, description: str }
+    ConnectionFailed { detail: str }
+    Timeout { detail: str }
+    InvalidResponse { detail: str }
+    FileNotFound { path: str }
+    FileTooLarge { path: str, size: u64, max_size: u64 }
+    FileChangedDuringUpload { path: str }
+    ServerExited { detail: str }
+    Io { message: str }
+}
+
+/// Whether `e` is safe to retry with bounded backoff.
+/// Permanent auth, permission, validation, and missing-file errors are never retried.
+pub fn BotApiError.is_retryable(e: BotApiError) -> bool {
+    match e {
+        .RateLimited { .. } | .ServerError { .. } | .ConnectionFailed { .. } | .Timeout { .. } | .InvalidResponse { .. } | .FileChangedDuringUpload { .. } | .ServerExited { .. } => true
+        .DisallowedEndpoint { .. } | .Unauthorized { .. } | .Forbidden { .. } | .BadRequest { .. } | .NotFound { .. } | .HttpStatus { .. } | .FileNotFound { .. } | .FileTooLarge { .. } | .Io { .. } => false
+    }
+}
+
+/// Optional delay hint in nanoseconds derived from Telegram's `retry_after`.
+pub fn BotApiError.retry_after_ns(e: BotApiError) -> Option<u64> {
+    match e {
+        .RateLimited { retry_after_secs, .. } => {
+            if retry_after_secs > 0 {
+                .Some(schedule.secs(retry_after_secs))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+@derive(std.Json)
+priv struct GetChatPayload {
+    chat_id: str
+}
+
+@derive(std.Json)
+priv struct GetChatMemberPayload {
+    chat_id: str
+    user_id: i64
+}
+
+@derive(std.Json)
+priv struct SendMessagePayload {
+    chat_id: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct SendDocumentPayload {
+    chat_id: str
+    document: str
+    @std.Json(omit_empty)
+    caption: Option<str>
+    disable_content_type_detection: bool
+}
+
+priv fn make_timeout(timeout_ms: u64) -> http.ClientTimeout {
+    let connect_ms = std.num.min(timeout_ms, 10_000)
+    http.ClientTimeout {
+        connect_ms
+        headers_ms: timeout_ms
+        total_ms: timeout_ms
+        idle_ms: timeout_ms
+    }
+}
+
+priv fn map_client_error(err: http.ClientError, token: str) -> BotApiError {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { phase } => BotApiError.Timeout {
+                detail: "request timed out during $phase"
+            }
+            http.RequestError.Connect { detail } => BotApiError.ConnectionFailed {
+                detail: redact_secrets(detail, [token.clone()])
+            }
+            http.RequestError.Transport { detail } => BotApiError.ConnectionFailed {
+                detail: redact_secrets(detail, [token.clone()])
+            }
+            http.RequestError.BodyRead { detail } => BotApiError.ConnectionFailed {
+                detail: redact_secrets(detail, [token.clone()])
+            }
+            http.RequestError.Insecure | http.RequestError.PrivateAddress { .. } | http.RequestError.Downgrade { .. } => BotApiError.DisallowedEndpoint {
+                message: "HTTP client policy rejected loopback endpoint; provide http.ClientFetch(local_http_fetch_config())"
+            }
+            http.RequestError.InvalidUrl { detail } => BotApiError.DisallowedEndpoint {
+                message: redact_secrets(detail, [token.clone()])
+            }
+            http.RequestError.Cancelled => BotApiError.ConnectionFailed {
+                detail: "request was cancelled"
+            }
+            other => BotApiError.ConnectionFailed {
+                detail: redact_secrets("$other", [token.clone()])
+            }
+        }
+        http.ClientError.Response { status, headers, body, .. } => {
+            map_telegram_error_response(status, headers, body.view_of(), token)
+        }
+    }
+}
+
+priv fn header_retry_after_secs(headers: http.ClientHeaders) -> Option<u64> {
+    let .Some(raw) = headers.get("retry-after") else { return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let parsed = std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } | std.Overflow => return .None
+    }
+    .Some(parsed)
+}
+
+priv fn map_telegram_error_response(
+    status: u16,
+    headers: http.ClientHeaders,
+    body: [u8],
+    token: str,
+) -> BotApiError {
+    let error_code: u64 = status.to_u64()
+    let description = "HTTP $status"
+    let retry_after: Option<u64> = header_retry_after_secs(headers)
+
+    let parsed = try {
+        let cur = std.json.Cursor.new(body)
+        let code_opt = cur.opt_u64("error_code")?
+        let desc_opt = cur.opt_str("description")?
+        let params_opt = cur.opt_field("parameters")?
+        let ra_opt: Option<u64> = if params_opt is .Some(params) {
+            params.opt_u64("retry_after")?
+        } else {
+            .None
+        }
+        (code_opt, desc_opt, ra_opt)
+    } catch {
+        std.json.Bad { .. } => (Option<u64>.None, Option<str>.None, Option<u64>.None)
+    }
+    if parsed.0 is .Some(c) { error_code = c }
+    if parsed.1 is .Some(d) { description = d }
+    if parsed.2 is .Some(ra) { retry_after = .Some(ra) }
+
+    let clean_desc = redact_secrets(description, [token.clone()])
+    if error_code == 429 || status == 429 {
+        return BotApiError.RateLimited {
+            retry_after_secs: retry_after ?? 1
+            description: clean_desc
+        }
+    }
+    if error_code == 401 || status == 401 {
+        return BotApiError.Unauthorized { description: clean_desc }
+    }
+    if error_code == 403 || status == 403 {
+        return BotApiError.Forbidden { description: clean_desc }
+    }
+    if error_code == 404 || status == 404 {
+        return BotApiError.NotFound { description: clean_desc }
+    }
+    if error_code == 400 || status == 400 {
+        return BotApiError.BadRequest { description: clean_desc }
+    }
+    if error_code >= 500 || status >= 500 {
+        return BotApiError.ServerError { status, description: clean_desc }
+    }
+    BotApiError.HttpStatus { status, description: clean_desc }
+}
+
+priv fn validate_endpoint_before_call(endpoint: LocalEndpoint) fails { BotApiError } {
+    if endpoint.host() != LOOPBACK_HOST || endpoint.port() == 0 {
+        fail BotApiError.DisallowedEndpoint {
+            message: "refusing to send Bot API request to non-loopback endpoint"
+        }
+    }
+}
+
+/// Checks whether the Local Bot API server is listening and responding on `endpoint`.
+/// Never sends the bot token. Recognizes Telegram's `GET /` 404 JSON envelope as ready.
+pub fn check_local_server_ready(
+    endpoint: LocalEndpoint,
+    timeout_ms: u64 = 1_000,
+) -> bool needs { http.Client } {
+    if endpoint.host() != LOOPBACK_HOST || endpoint.port() == 0 {
+        return false
+    }
+    let req = http.ClientRequest.get("${endpoint.base_url()}/")
+        .with_timeout(make_timeout(timeout_ms))
+        .with_max_response_bytes(65_536)
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Request { .. } => return false
+        http.ClientError.Response { status, body, .. } => {
+            if status == 404 {
+                return is_telegram_error_404_json(body.view_of())
+            }
+            return false
+        }
+    }
+    if resp.status == 404 {
+        return is_telegram_error_404_json(resp.body.view_of())
+    }
+    if resp.status == 200 {
+        return is_telegram_ok_json(resp.body.view_of())
+    }
+    false
+}
+
+priv fn is_telegram_error_404_json(body: [u8]) -> bool {
+    let ok_flag = try {
+        let cur = std.json.Cursor.new(body)
+        let ok = cur.opt_bool("ok")?
+        let code = cur.opt_u64("error_code")?
+        (ok, code)
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    ok_flag.0 == .Some(false) && ok_flag.1 == .Some(404)
+}
+
+priv fn is_telegram_ok_json(body: [u8]) -> bool {
+    let cur = std.json.Cursor.new(body)
+    let ok = cur.opt_bool("ok") catch {
+        std.json.Bad { .. } => return false
+    }
+    ok == .Some(true)
+}
+
+priv fn execute_json_post(
+    endpoint: LocalEndpoint,
+    bot_token: std.Redacted<str>,
+    method: str,
+    json_body: str,
+    timeout_ms: u64,
+) -> Vec<u8> needs { http.Client } fails { BotApiError } {
+    validate_endpoint_before_call(endpoint)?
+    let raw_token: view str = bot_token.expose()
+    let url = endpoint.bot_method_url(bot_token, method)
+    let req = http.ClientRequest.post(url)
+        .with_timeout(make_timeout(timeout_ms))
+        .with_max_response_bytes(4_194_304)
+        .with_json_body(json_body)
+    let resp = http.Client.execute(req) catch {
+        err => fail map_client_error(err, raw_token)
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail map_telegram_error_response(resp.status, resp.headers, resp.body.view_of(), raw_token)
+    }
+    let is_ok = try {
+        let cur = std.json.Cursor.new(resp.body.view_of())
+        cur.field("ok")?.as_bool()?
+    } catch {
+        std.json.Bad { .. } => fail BotApiError.InvalidResponse {
+            detail: "response from $method is not valid Telegram Bot API JSON"
+        }
+    }
+    if !is_ok {
+        fail map_telegram_error_response(resp.status, resp.headers, resp.body.view_of(), raw_token)
+    }
+    resp.body
+}
+
+priv fn execute_get(
+    endpoint: LocalEndpoint,
+    bot_token: std.Redacted<str>,
+    method: str,
+    timeout_ms: u64,
+) -> Vec<u8> needs { http.Client } fails { BotApiError } {
+    validate_endpoint_before_call(endpoint)?
+    let raw_token: view str = bot_token.expose()
+    let url = endpoint.bot_method_url(bot_token, method)
+    let req = http.ClientRequest.get(url)
+        .with_timeout(make_timeout(timeout_ms))
+        .with_max_response_bytes(1_048_576)
+    let resp = http.Client.execute(req) catch {
+        err => fail map_client_error(err, raw_token)
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail map_telegram_error_response(resp.status, resp.headers, resp.body.view_of(), raw_token)
+    }
+    let is_ok = try {
+        let cur = std.json.Cursor.new(resp.body.view_of())
+        cur.field("ok")?.as_bool()?
+    } catch {
+        std.json.Bad { .. } => fail BotApiError.InvalidResponse {
+            detail: "response from $method is not valid Telegram Bot API JSON"
+        }
+    }
+    if !is_ok {
+        fail map_telegram_error_response(resp.status, resp.headers, resp.body.view_of(), raw_token)
+    }
+    resp.body
+}
+
+/// Calls `getMe` to validate the bot token and inspect the bot's identity.
+pub fn get_me(
+    endpoint: LocalEndpoint,
+    bot_token: std.Redacted<str>,
+    timeout_ms: u64 = 15_000,
+) -> BotUser needs { http.Client } fails { BotApiError } {
+    let body = execute_get(endpoint, bot_token, "getMe", timeout_ms)?
+    try {
+        let res = std.json.Cursor.new(body.view_of()).field("result")?
+        BotUser {
+            id: res.field("id")?.as_i64()?
+            is_bot: res.field("is_bot")?.as_bool()?
+            first_name: res.field("first_name")?.as_str()?
+            username: res.opt_str("username")?
+        }
+    } catch {
+        std.json.Bad { .. } => fail BotApiError.InvalidResponse {
+            detail: "getMe response is missing required bot user fields"
+        }
+    }
+}
+
+/// Calls `getChat` and returns `(chat_id, title, chat_type)`.
+pub fn get_chat(
+    endpoint: LocalEndpoint,
+    bot_token: std.Redacted<str>,
+    chat_id: str,
+    timeout_ms: u64 = 15_000,
+) -> (i64, Option<str>, str) needs { http.Client } fails { BotApiError } {
+    let payload = std.json.encode(GetChatPayload { chat_id: chat_id.clone() })
+    let body = execute_json_post(endpoint, bot_token, "getChat", payload, timeout_ms)?
+    try {
+        let res = std.json.Cursor.new(body.view_of()).field("result")?
+        (
+            res.field("id")?.as_i64()?,
+            res.opt_str("title")?,
+            res.field("type")?.as_str()?,
+        )
+    } catch {
+        std.json.Bad { .. } => fail BotApiError.InvalidResponse {
+            detail: "getChat response is missing required chat fields"
+        }
+    }
+}
+
+/// Verifies that the configured channel exists and the bot has permission to post messages.
+pub fn verify_channel(
+    endpoint: LocalEndpoint,
+    bot_token: std.Redacted<str>,
+    bot_id: i64,
+    chat_id: str,
+    timeout_ms: u64 = 15_000,
+) -> ChannelInfo needs { http.Client } fails { BotApiError } {
+    let chat = get_chat(endpoint, bot_token, chat_id, timeout_ms)?
+    let payload = std.json.encode(GetChatMemberPayload {
+        chat_id: chat_id.clone()
+        user_id: bot_id
+    })
+    let body = execute_json_post(endpoint, bot_token, "getChatMember", payload, timeout_ms)?
+    let member = try {
+        let res = std.json.Cursor.new(body.view_of()).field("result")?
+        let status = res.field("status")?.as_str()?
+        let can_post = res.opt_bool("can_post_messages")? ?? false
+        (status, can_post)
+    } catch {
+        std.json.Bad { .. } => fail BotApiError.InvalidResponse {
+            detail: "getChatMember response is missing status field"
+        }
+    }
+    let bot_status = member.0
+    let can_post = match bot_status {
+        "creator" => true
+        "administrator" => if chat.2 == "channel" { member.1 } else { true }
+        "member" => chat.2 != "channel"
+        _ => false
+    }
+    if !can_post {
+        fail BotApiError.Forbidden {
+            description: "bot status '$bot_status' does not allow posting to chat type '${chat.2}'"
+        }
+    }
+    ChannelInfo {
+        id: chat.0
+        title: chat.1
+        chat_type: chat.2
+        bot_status
+        can_post_messages: can_post
+    }
+}
+
+/// Calls `sendMessage` on the Local Bot API server.
+pub fn send_message(
+    endpoint: LocalEndpoint,
+    bot_token: std.Redacted<str>,
+    chat_id: str,
+    text: str,
+    timeout_ms: u64 = 30_000,
+) -> SentMessage needs { http.Client } fails { BotApiError } {
+    let payload = std.json.encode(SendMessagePayload { chat_id: chat_id.clone(), text: text.clone() })
+    let body = execute_json_post(endpoint, bot_token, "sendMessage", payload, timeout_ms)?
+    try {
+        let res = std.json.Cursor.new(body.view_of()).field("result")?
+        let chat = res.field("chat")?
+        SentMessage {
+            message_id: res.field("message_id")?.as_i64()?
+            chat_id: chat.field("id")?.as_i64()?
+            date: res.opt_u64("date")? ?? 0
+        }
+    } catch {
+        std.json.Bad { .. } => fail BotApiError.InvalidResponse {
+            detail: "sendMessage response is missing message_id or chat.id"
+        }
+    }
+}
+
+/// Uploads a local file via `sendDocument` using the Local Bot API server's
+/// `file:///...` URI scheme so file bytes are never buffered in Blood heap memory.
+pub fn send_document_local(
+    endpoint: LocalEndpoint,
+    bot_token: std.Redacted<str>,
+    req: SendDocumentRequest,
+    timeout_ms: u64 = 120_000,
+) -> SentDocument needs { http.Client, std.sys.Fs } fails { BotApiError } {
+    let resolved = std.sys.Fs.resolve(req.file_path) catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => fail BotApiError.FileNotFound { path }
+            _ => fail BotApiError.Io { message: "failed to resolve '$path': $kind" }
+        }
+    }
+    let st = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => fail BotApiError.FileNotFound { path }
+            _ => fail BotApiError.Io { message: "failed to stat '$path': $kind" }
+        }
+    }
+    if !(st.kind is .File) {
+        fail BotApiError.BadRequest {
+            description: "upload target '$resolved' is not a regular file"
+        }
+    }
+    if st.len > MAX_LOCAL_UPLOAD_BYTES {
+        fail BotApiError.FileTooLarge {
+            path: resolved
+            size: st.len
+            max_size: MAX_LOCAL_UPLOAD_BYTES
+        }
+    }
+    let file_uri = local_file_uri(resolved) catch {
+        ConfigError.InvalidValue { message, .. } | ConfigError.MissingCredential { message, .. } | ConfigError.DisallowedHost { message, .. } | ConfigError.LoadFailed { message } => fail BotApiError.BadRequest {
+            description: message
+        }
+    }
+    let payload = std.json.encode(SendDocumentPayload {
+        chat_id: req.chat_id.clone()
+        document: file_uri
+        caption: req.caption.clone()
+        disable_content_type_detection: req.disable_content_type_detection
+    })
+    let body = execute_json_post(endpoint, bot_token, "sendDocument", payload, timeout_ms)?
+    try {
+        let res = std.json.Cursor.new(body.view_of()).field("result")?
+        let chat = res.field("chat")?
+        let doc_opt = res.opt_field("document")?
+        let file_id: Option<str> = .None
+        let file_unique_id: Option<str> = .None
+        let file_name: Option<str> = .None
+        let file_size: Option<u64> = .None
+        if doc_opt is .Some(doc) {
+            file_id = doc.opt_str("file_id")?
+            file_unique_id = doc.opt_str("file_unique_id")?
+            file_name = doc.opt_str("file_name")?
+            file_size = doc.opt_u64("file_size")?
+        }
+        SentDocument {
+            message_id: res.field("message_id")?.as_i64()?
+            chat_id: chat.field("id")?.as_i64()?
+            date: res.opt_u64("date")? ?? 0
+            file_id
+            file_unique_id
+            file_name
+            file_size
+        }
+    } catch {
+        std.json.Bad { .. } => fail BotApiError.InvalidResponse {
+            detail: "sendDocument response is missing message_id or chat.id"
+        }
+    }
+}
+
+/// Builds the bounded exponential-backoff schedule with full jitter.
+pub fn build_retry_schedule(policy: RetryPolicy) -> schedule.Schedule {
+    let base = schedule.exponential(schedule.ms(policy.base_delay_ms))
+    let capped = base.capped(schedule.ms(policy.max_delay_ms)) ?? base
+    let jittered = capped.jittered(.Full) ?? capped
+    jittered.with_recurs(policy.max_retries) ?? schedule.recurs(policy.max_retries)
+}
+
+/// Runs `op` with bounded exponential backoff, jitter, and Telegram `retry_after` hints.
+/// Permanent errors fail immediately without retry.
+pub fn execute_with_retry<T>(
+    policy: RetryPolicy,
+    seed: u64,
+    op: u64 -> Result<T, BotApiError>,
+) -> Result<T, BotApiError> needs { std.sys.Clock } {
+    let sched = build_retry_schedule(policy)
+    let driver = sched.start_at(std.sys.Clock.now())
+    let rng = std.rand.seeded(seed)
+    loop (attempt: u64 = 0) {
+        let outcome = op(attempt)
+        match outcome {
+            .Ok(value) => break .Ok(value)
+            .Err(err) => {
+                if !err.is_retryable() {
+                    break .Err(err)
+                }
+                let entropy = rng.next()
+                let step = driver.step(std.sys.Clock.now(), entropy, err.retry_after_ns())
+                match step {
+                    .Continue { delay_ns, .. } => {
+                        if delay_ns > 0 {
+                            std.sys.Clock.sleep(std.time.Duration { ns: delay_ns.to_i64() })
+                        }
+                        continue(attempt + 1)
+                    }
+                    .Done => break .Err(err)
+                }
+            }
+        }
+    }
+}

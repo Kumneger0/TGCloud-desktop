@@ -1,0 +1,736 @@
+namespace tgcloud
+
+/// Structured errors from managing the Local Bot API server child process.
+@derive(Eq, Show)
+pub enum ManagerError {
+    Config { detail: str }
+    BinaryNotFound { searched: str }
+    BinaryNotExecutable { path: str }
+    UnsupportedPlatform { detail: str }
+    PortInUse { port: u16 }
+    AlreadyLocked { lock_path: str, holder_pid: u64 }
+    SpawnFailed { message: str }
+    PrematureExit { exit_summary: str, stderr_redacted: str }
+    StartupTimeout { timeout_ms: u64, stderr_redacted: str }
+    NotRunning
+    Io { message: str }
+}
+
+/// Outcome returned after stopping the Local Bot API server process.
+@derive(Eq, Show)
+pub struct StopOutcome {
+    pub exit: Option<std.sys.Exit>
+    pub forced_kill: bool
+    pub stderr_redacted: str
+}
+
+priv const MAX_STDERR_CAPTURE_BYTES: u64 = 16_384
+priv const LOCK_FILE_NAME: str = "tgcloud-bot-api.lock"
+priv const EXEC_MODE_MASK: u16 = 73 // 0o111
+
+/// Detects the supported Linux architecture directory name for bundled binaries.
+pub fn detect_host_arch() -> str fails { ManagerError } {
+    if !(std.os.target() is .Linux) {
+        fail ManagerError.UnsupportedPlatform {
+            detail: "TGCloud currently bundles and manages Local Bot API server on Linux only"
+        }
+    }
+    match std.os.host_arch_raw() {
+        .Some(.X86_64) => "linux-x86_64"
+        .Some(.Aarch64) => "linux-arm64"
+        .None => fail ManagerError.UnsupportedPlatform {
+            detail: "unsupported CPU architecture (supported: x86_64, aarch64)"
+        }
+    }
+}
+
+priv fn validate_binary_candidate(path: str) -> str needs { std.sys.Fs } fails { ManagerError } {
+    let resolved = std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { kind, path: err_path } => match kind {
+            .NotFound => fail ManagerError.BinaryNotFound { searched: err_path }
+            _ => fail ManagerError.Io { message: "failed to resolve binary '$err_path': $kind" }
+        }
+    }
+    let st = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { kind, path: err_path } => match kind {
+            .NotFound => fail ManagerError.BinaryNotFound { searched: err_path }
+            _ => fail ManagerError.Io { message: "failed to stat binary '$err_path': $kind" }
+        }
+    }
+    if !(st.kind is .File) {
+        fail ManagerError.BinaryNotExecutable { path: resolved }
+    }
+    if st.mode != 0 && (st.mode & EXEC_MODE_MASK) == 0 {
+        fail ManagerError.BinaryNotExecutable { path: resolved }
+    }
+    resolved
+}
+
+/// Locates and validates the bundled or explicitly configured `telegram-bot-api` executable.
+pub fn resolve_server_binary(
+    explicit: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { ManagerError } {
+    if explicit is .Some(override_path) {
+        let trimmed = override_path.trim()
+        if trimmed.is_empty() {
+            fail ManagerError.Config {
+                detail: "configured server_binary path is empty"
+            }
+        }
+        return validate_binary_candidate(trimmed)?
+    }
+
+    let arch = detect_host_arch()?
+    let candidates: Vec<str> = []
+    if (try std.sys.Process.self_path()).ok() is .Some(self_exe) {
+        if (try std.path.parent(self_exe)).ok() is .Some(exe_dir) {
+            candidates.push(std.path.join(exe_dir, "telegram-bot-api"))
+            candidates.push(std.path.join(exe_dir, "vendor/telegram-bot-api/$arch/bin/telegram-bot-api"))
+            if (try std.path.parent(exe_dir)).ok() is .Some(parent_dir) {
+                candidates.push(std.path.join(parent_dir, "vendor/telegram-bot-api/$arch/bin/telegram-bot-api"))
+            }
+        }
+    }
+    candidates.push("vendor/telegram-bot-api/$arch/bin/telegram-bot-api")
+
+    let searched = ""
+    for i in 0..candidates.len() {
+        let cand = candidates[i].clone()
+        if i > 0 { searched.push(", ") }
+        searched.push(cand)
+        let ok = validate_binary_candidate(cand) catch {
+            ManagerError.BinaryNotFound { .. } => continue
+            ManagerError.BinaryNotExecutable { path } => fail ManagerError.BinaryNotExecutable { path }
+            ManagerError.Io { message } => fail ManagerError.Io { message }
+            ManagerError.Config { detail } => fail ManagerError.Config { detail }
+            ManagerError.UnsupportedPlatform { detail } => fail ManagerError.UnsupportedPlatform { detail }
+            ManagerError.PortInUse { port } => fail ManagerError.PortInUse { port }
+            ManagerError.AlreadyLocked { lock_path, holder_pid } => fail ManagerError.AlreadyLocked { lock_path, holder_pid }
+            ManagerError.SpawnFailed { message } => fail ManagerError.SpawnFailed { message }
+            ManagerError.PrematureExit { exit_summary, stderr_redacted } => fail ManagerError.PrematureExit { exit_summary, stderr_redacted }
+            ManagerError.StartupTimeout { timeout_ms, stderr_redacted } => fail ManagerError.StartupTimeout { timeout_ms, stderr_redacted }
+            ManagerError.NotRunning => fail ManagerError.NotRunning
+        }
+        return ok
+    }
+    fail ManagerError.BinaryNotFound { searched }
+}
+
+/// Runs `<path> --version` with a bounded timeout to verify the executable launches cleanly.
+pub fn verify_server_binary(
+    path: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { ManagerError } {
+    let valid = validate_binary_candidate(path)?
+    let cmd = std.sys.Command {
+        program: valid.clone()
+        args: ["--version"]
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 5_000_000_000
+        raw_win_args: .None
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, path: err_path } => fail ManagerError.SpawnFailed {
+            message: "failed to launch '$err_path': $kind"
+        }
+        std.sys.Nonzero { output } => fail ManagerError.SpawnFailed {
+            message: "version check failed (${format_exit_summary(output.status)}): ${output.stderr.trim()}"
+        }
+    }
+    let ver = out.stdout.trim()
+    if ver.is_empty() {
+        out.stderr.trim()
+    } else {
+        ver
+    }
+}
+
+/// Allocates a free TCP port on `127.0.0.1` (or verifies `preferred` is currently unbound).
+pub fn allocate_loopback_port(preferred: u16) -> u16 needs { std.sys.Net } fails { ManagerError } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.LOCALHOST
+        port: preferred
+    }
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 1
+        v6_only: .None
+    }
+    let fd = std.sys.Net.listen(addr, opts) catch {
+        std.sys.IoError { kind, .. } => {
+            if preferred != 0 {
+                fail ManagerError.PortInUse { port: preferred }
+            }
+            fail ManagerError.Io { message: "failed to allocate loopback port: $kind" }
+        }
+    }
+    let port_res = try {
+        std.sys.Net.local_port(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try std.sys.Net.close(move fd)
+            fail ManagerError.Io { message: "failed to read bound loopback port: $kind" }
+        }
+    }
+    std.sys.Net.close(move fd) catch {
+        std.sys.IoError { kind, .. } => fail ManagerError.Io {
+            message: "failed to close probe socket: $kind"
+        }
+    }
+    port_res
+}
+
+priv fn parse_lock_pid(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let pid = std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } | std.Overflow => return .None
+    }
+    if pid == 0 { .None } else { .Some(pid) }
+}
+
+priv fn process_alive(pid: u64) -> bool needs { std.sys.Process } {
+    std.sys.Process.kill(pid, 0) catch {
+        std.os.Errno { code } => return code != std.os.ESRCH
+    }
+    true
+}
+
+priv fn acquire_data_lock(
+    data_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { ManagerError } {
+    let lock_path = std.path.join(data_dir, LOCK_FILE_NAME)
+    let my_pid = std.sys.Process.pid().to_u64()
+    loop (attempt: u64 = 0) {
+        let fd_res = try {
+            std.sys.Fs.open(lock_path, .CreateNew)?
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .Exists => {
+                    let raw_opt: Option<str> = try {
+                        std.sys.Fs.read_text(lock_path)?
+                    }
+                    let raw = raw_opt ?? ""
+                    if parse_lock_pid(raw) is .Some(holder_pid) {
+                        if process_alive(holder_pid) {
+                            fail ManagerError.AlreadyLocked {
+                                lock_path
+                                holder_pid
+                            }
+                        }
+                    }
+                    if attempt >= 1 {
+                        fail ManagerError.AlreadyLocked {
+                            lock_path
+                            holder_pid: 0
+                        }
+                    }
+                    std.sys.Fs.remove(lock_path) catch {
+                        std.sys.IoError { kind: rm_kind, .. } => {
+                            if !(rm_kind is .NotFound) {
+                                fail ManagerError.Io {
+                                    message: "failed to remove stale lock '$lock_path': $rm_kind"
+                                }
+                            }
+                        }
+                    }
+                    continue(attempt + 1)
+                }
+                _ => fail ManagerError.Io {
+                    message: "failed to create lock file '$path': $kind"
+                }
+            }
+        }
+        let pid_text = "$my_pid\n"
+        let pid_bytes = std.bytes.of_str(pid_text)
+        let write_err: Option<std.sys.IoKind> = .None
+        std.sys.Fs.write_all(fd_res, pid_bytes.view_of()) catch {
+            std.sys.IoError { kind, .. } => write_err = .Some(kind)
+        }
+        std.sys.Fs.close_quiet(move fd_res)
+        if write_err is .Some(kind) {
+            let _ = try std.sys.Fs.remove(lock_path)
+            fail ManagerError.Io {
+                message: "failed to write lock file '$lock_path': $kind"
+            }
+        }
+        return lock_path
+    }
+}
+
+priv fn release_data_lock(lock_path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(lock_path) catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+priv fn clean_temp_dir_contents(temp_dir: str, data_dir: str) needs { std.sys.Fs, std.Log } {
+    if temp_dir.is_empty() || std.path.normalize(temp_dir) == std.path.normalize(data_dir) {
+        return
+    }
+    let entries = std.sys.Fs.list(temp_dir) catch {
+        std.sys.IoError { kind, path } => {
+            if !(kind is .NotFound) {
+                std.Log.emit(.Warn, "tgcloud.manager", .None, "failed to list temp_dir '$path': $kind", [])
+            }
+            return
+        }
+    }
+    for entry in entries {
+        let full = std.path.join(temp_dir, entry.name)
+        std.sys.Fs.remove_tree(full) catch {
+            std.sys.IoError { kind, path } => {
+                std.Log.emit(.Warn, "tgcloud.manager", .None, "failed to remove temp entry '$path': $kind", [])
+            }
+        }
+    }
+}
+
+priv fn format_exit_summary(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit code $code"
+        .Signal { number } => "signal $number"
+        .Unknown => "unknown exit status"
+    }
+}
+
+priv fn build_child_env(config: ServerConfig) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    let inherited = std.sys.Env.vars()
+    for pair in inherited {
+        if pair.0 != "TELEGRAM_API_ID" && pair.0 != "TELEGRAM_API_HASH" {
+            entries.push("${pair.0}=${pair.1}")
+        }
+    }
+    let hash_view: view str = config.api_hash.expose()
+    entries.push("TELEGRAM_API_ID=${config.api_id}")
+    entries.push("TELEGRAM_API_HASH=$hash_view")
+    entries
+}
+
+priv fn drain_stderr_bounded(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, wait_ns: u64) {
+    loop (iters: u64 = 0) {
+        if iters >= 8 || buf.len() >= MAX_STDERR_CAPTURE_BYTES { break }
+        let chunk = std.bytes.Bytes.with_capacity(2048)
+        let n = child.read_stderr_within(mut chunk, wait_ns) catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 { break }
+        let remaining = MAX_STDERR_CAPTURE_BYTES - buf.len()
+        let take = std.num.min(n, remaining)
+        buf.push_bytes(chunk.view_of()[..take])
+        if n < 2048 { break }
+        continue(iters + 1)
+    }
+}
+
+priv fn redacted_stderr_text(buf: std.bytes.Bytes, api_hash: std.Redacted<str>) -> str {
+    let raw = std.text.from_utf8_lossy(buf.view_of())
+    let h: str = api_hash.expose().to_owned()
+    let trimmed: str = raw.trim()
+    redact_secrets(trimmed, [h])
+}
+
+priv fn restore_child(mut slot: Option<std.sys.IoChild>, move c: std.sys.IoChild) needs { std.sys.Process } {
+    let prev = std.mem.replace(mut slot, .Some(move c))
+    if move prev is .Some(extra) {
+        extra.abort()
+    }
+}
+
+priv fn clear_child(mut slot: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    let prev = std.mem.replace(mut slot, .None)
+    if move prev is .Some(extra) {
+        extra.abort()
+    }
+}
+
+/// Manages Telegram's official Local Bot API server as a child process bound to `127.0.0.1`.
+/// Structurally linear because it owns the `std.sys.IoChild` handle; consume it with
+/// `close(move m, timeout_ms)` (or `stop` before dropping).
+pub linear struct LocalBotApiManager {
+    priv config: ServerConfig
+    priv child: Option<std.sys.IoChild>
+    priv endpoint: Option<LocalEndpoint>
+    priv lock_path: Option<str>
+    priv stderr_buf: std.bytes.Bytes
+    priv binary_path: Option<str>
+}
+
+/// Constructs a stopped `LocalBotApiManager` with the supplied server configuration.
+pub fn LocalBotApiManager.new(move config: ServerConfig) -> LocalBotApiManager {
+    LocalBotApiManager {
+        config
+        child: .None
+        endpoint: .None
+        lock_path: .None
+        stderr_buf: std.bytes.Bytes.with_capacity(1024)
+        binary_path: .None
+    }
+}
+
+/// Returns the active loopback endpoint when the server is started.
+pub fn LocalBotApiManager.local_endpoint(m: LocalBotApiManager) -> Option<LocalEndpoint> {
+    m.endpoint.clone()
+}
+
+/// Returns the resolved executable path once located.
+pub fn LocalBotApiManager.binary_path(m: LocalBotApiManager) -> Option<str> {
+    m.binary_path.clone()
+}
+
+/// Returns the PID of the currently tracked child process, if any.
+pub fn LocalBotApiManager.pid(m: LocalBotApiManager) -> Option<u32> {
+    if m.child is .Some(c) {
+        .Some(c.pid())
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` if the managed child process is still alive.
+/// Automatically reaps an exited child handle, releases its lockfile, and clears stale endpoint state.
+pub fn LocalBotApiManager.is_running(mut m: LocalBotApiManager) -> bool needs { std.sys.Fs, std.sys.Process, std.Log } {
+    let taken = std.mem.replace(mut m.child, .None)
+    match move taken {
+        .None => false
+        .Some(c) => {
+            let status = c.try_wait() catch {
+                std.sys.IoError { .. } => {
+                    restore_child(mut m.child, move c)
+                    return true
+                }
+            }
+            if status is .Some(_) {
+                drain_stderr_bounded(mut c, mut m.stderr_buf, 1_000_000)
+                let _ = try c.close_exit()
+                m.endpoint = .None
+                if std.mem.replace(mut m.lock_path, .None) is .Some(lp) {
+                    release_data_lock(lp)
+                }
+                false
+            } else {
+                restore_child(mut m.child, move c)
+                true
+            }
+        }
+    }
+}
+
+/// Starts the Local Bot API server if not already running and waits until it accepts
+/// HTTP requests on `127.0.0.1:<port>`.
+pub fn LocalBotApiManager.start(
+    mut m: LocalBotApiManager,
+) -> LocalEndpoint needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } fails { ManagerError } {
+    if m.is_running() {
+        if m.endpoint is .Some(ep) {
+            if check_local_server_ready(ep, 1_000) {
+                return ep.clone()
+            }
+        }
+    }
+    m.config.validate() catch {
+        cfg_err => fail ManagerError.Config { detail: "$cfg_err" }
+    }
+    let bin_path = resolve_server_binary(m.config.server_binary)?
+    std.sys.Fs.make_dir_all(m.config.data_dir) catch {
+        std.sys.IoError { kind, path } => fail ManagerError.Io {
+            message: "failed to create data_dir '$path': $kind"
+        }
+    }
+    let abs_data = std.sys.Fs.resolve(m.config.data_dir) catch {
+        std.sys.IoError { kind, path } => fail ManagerError.Io {
+            message: "failed to resolve data_dir '$path': $kind"
+        }
+    }
+    std.sys.Fs.make_dir_all(m.config.temp_dir) catch {
+        std.sys.IoError { kind, path } => fail ManagerError.Io {
+            message: "failed to create temp_dir '$path': $kind"
+        }
+    }
+    let abs_temp = std.sys.Fs.resolve(m.config.temp_dir) catch {
+        std.sys.IoError { kind, path } => fail ManagerError.Io {
+            message: "failed to resolve temp_dir '$path': $kind"
+        }
+    }
+    clean_temp_dir_contents(abs_temp, abs_data)
+
+    let lock_path = acquire_data_lock(abs_data)?
+    let port = allocate_loopback_port(m.config.port) catch {
+        err => {
+            release_data_lock(lock_path)
+            fail err
+        }
+    }
+    let endpoint = LocalEndpoint.loopback(port) catch {
+        err => {
+            release_data_lock(lock_path)
+            fail ManagerError.Config { detail: "$err" }
+        }
+    }
+    let env_entries = build_child_env(m.config)
+    let args: Vec<str> = [
+        "--local",
+        "--http-ip-address=127.0.0.1",
+        "--http-port=$port",
+        "--dir=$abs_data",
+        "--temp-dir=$abs_temp",
+        "--verbosity=${m.config.verbosity}",
+    ]
+    let cmd = std.sys.Command {
+        program: bin_path.clone()
+        args
+        cwd: abs_data.clone()
+        env: .Some(move env_entries)
+        stdout: .Null
+        stderr: .Capture
+        timeout_ns: 0
+        raw_win_args: .None
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+        std.sys.IoError { kind, path } => {
+            release_data_lock(lock_path)
+            fail ManagerError.SpawnFailed {
+                message: "failed to spawn Local Bot API server '$path': $kind"
+            }
+        }
+    }
+    m.stderr_buf.clear()
+    restore_child(mut m.child, move child)
+    m.endpoint = .Some(endpoint.clone())
+    m.lock_path = .Some(lock_path)
+    m.binary_path = .Some(bin_path)
+
+    std.Log.emit(
+        .Info,
+        "tgcloud.manager",
+        .None,
+        "started local bot api server at ${endpoint.base_url()}",
+        [],
+    )
+    m.wait_until_ready(m.config.startup_timeout_ms) catch {
+        err => {
+            let _ = m.stop(m.config.shutdown_timeout_ms)
+            fail err
+        }
+    }
+    endpoint
+}
+
+/// Polls the loopback readiness endpoint with bounded exponential backoff until
+/// ready, premature exit, or `timeout_ms` expires.
+pub fn LocalBotApiManager.wait_until_ready(
+    mut m: LocalBotApiManager,
+    timeout_ms: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, std.Log } fails { ManagerError } {
+    let .Some(ep) = m.endpoint.clone() else {
+        fail ManagerError.NotRunning
+    }
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + schedule.ms(timeout_ms)
+    let base_sched = schedule.exponential(schedule.ms(50))
+    let poll_sched = base_sched.capped(schedule.ms(500)) ?? base_sched
+    let driver = poll_sched.start_at(start_ns)
+
+    loop (attempt: u64 = 0) {
+        let taken = std.mem.replace(mut m.child, .None)
+        let .Some(child) = taken else {
+            fail ManagerError.NotRunning
+        }
+        drain_stderr_bounded(mut child, mut m.stderr_buf, 10_000_000)
+        let exited = child.try_wait() catch {
+            std.sys.IoError { .. } => .None
+        }
+        if exited is .Some(status) {
+            drain_stderr_bounded(mut child, mut m.stderr_buf, 50_000_000)
+            let _ = try child.close_exit()
+            m.endpoint = .None
+            if std.mem.replace(mut m.lock_path, .None) is .Some(lp) {
+                release_data_lock(lp)
+            }
+            let summary = format_exit_summary(status)
+            let stderr_text = redacted_stderr_text(m.stderr_buf, m.config.api_hash)
+            fail ManagerError.PrematureExit {
+                exit_summary: summary
+                stderr_redacted: stderr_text
+            }
+        }
+        restore_child(mut m.child, move child)
+
+        if check_local_server_ready(ep, 1_000) {
+            return
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            let stderr_text = redacted_stderr_text(m.stderr_buf, m.config.api_hash)
+            fail ManagerError.StartupTimeout {
+                timeout_ms
+                stderr_redacted: stderr_text
+            }
+        }
+        let step = driver.step(now_ns, attempt, .None)
+        let desired_ns = match step {
+            .Continue { delay_ns, .. } => delay_ns
+            .Done => schedule.ms(100)
+        }
+        let remaining_ns = deadline_ns - now_ns
+        let sleep_ns = std.num.min(desired_ns, remaining_ns)
+        if sleep_ns > 0 {
+            std.sys.Clock.sleep(std.time.Duration { ns: sleep_ns.to_i64() })
+        }
+        continue(attempt + 1)
+    }
+}
+
+/// Gracefully shuts down the Local Bot API server via `SIGTERM`, escalating to
+/// forced termination (`SIGKILL`) only after `timeout_ms`. Cleans `temp_dir`
+/// without removing persistent state in `data_dir`.
+pub fn LocalBotApiManager.stop(
+    mut m: LocalBotApiManager,
+    timeout_ms: u64,
+) -> StopOutcome needs { std.sys.Fs, std.sys.Process, std.Log } {
+    let taken_child = std.mem.replace(mut m.child, .None)
+    let taken_lock = std.mem.replace(mut m.lock_path, .None)
+    m.endpoint = .None
+
+    let exit_opt: Option<std.sys.Exit> = .None
+    let forced_kill = false
+
+    match move taken_child {
+        .None => ()
+        .Some(child) => {
+            let pid = child.pid().to_u64()
+            let already = child.try_wait() catch {
+                std.sys.IoError { .. } => .None
+            }
+            if already is .Some(ex) {
+                drain_stderr_bounded(mut child, mut m.stderr_buf, 20_000_000)
+                let _ = try child.close_exit()
+                exit_opt = .Some(ex)
+            } else {
+                // Official graceful stop signal checked in telegram-bot-api: SignalType::Quit (SIGINT/SIGTERM/SIGQUIT).
+                std.sys.Process.kill(pid, std.sys.Signal.Term.number()) catch {
+                    std.os.Errno { code } => {
+                        if code != std.os.ESRCH {
+                            std.Log.emit(.Warn, "tgcloud.manager", .None, "SIGTERM to pid $pid failed with errno $code", [])
+                        }
+                    }
+                }
+                let waited = child.wait_within(schedule.ms(timeout_ms)) catch {
+                    std.sys.IoError { .. } => .None
+                }
+                drain_stderr_bounded(mut child, mut m.stderr_buf, 20_000_000)
+                if waited is .Some(ex) {
+                    let _ = try child.close_exit()
+                    exit_opt = .Some(ex)
+                } else {
+                    child.abort()
+                    forced_kill = true
+                }
+            }
+            std.Log.emit(
+                .Info,
+                "tgcloud.manager",
+                .None,
+                "stopped local bot api server (forced_kill=$forced_kill)",
+                [],
+            )
+        }
+    }
+
+    clean_temp_dir_contents(m.config.temp_dir, m.config.data_dir)
+    if taken_lock is .Some(lp) {
+        release_data_lock(lp)
+    }
+    let stderr_text = redacted_stderr_text(m.stderr_buf, m.config.api_hash)
+    StopOutcome {
+        exit: exit_opt
+        forced_kill
+        stderr_redacted: stderr_text
+    }
+}
+
+/// Ensures a healthy Local Bot API server is running, restarting it after a crash or hang.
+pub fn LocalBotApiManager.restart_if_needed(
+    mut m: LocalBotApiManager,
+) -> LocalEndpoint needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } fails { ManagerError } {
+    if m.is_running() {
+        if m.endpoint is .Some(ep) {
+            if check_local_server_ready(ep, 1_000) {
+                return ep.clone()
+            }
+        }
+        let _ = m.stop(m.config.shutdown_timeout_ms)
+    }
+    m.start()?
+}
+
+/// Consumes the manager and stops any running server process best-effort.
+pub fn LocalBotApiManager.close(
+    move m: LocalBotApiManager,
+    timeout_ms: u64,
+) needs { std.sys.Fs, std.sys.Process, std.Log } {
+    let _ = m.stop(timeout_ms)
+    let LocalBotApiManager { child, lock_path, config, .. } = m
+    if move child is .Some(c) {
+        c.abort()
+    }
+    clean_temp_dir_contents(config.temp_dir, config.data_dir)
+    if lock_path is .Some(lp) {
+        release_data_lock(lp)
+    }
+}
+
+/// Thread-safe handle preventing multiple application components from spawning
+/// duplicate Local Bot API server processes.
+pub linear struct SharedLocalBotApiManager {
+    priv inner: std.sync.Shared<std.sync.Mutex<LocalBotApiManager>>
+}
+
+/// Wraps a `LocalBotApiManager` in a shared mutex handle.
+pub fn SharedLocalBotApiManager.new(move manager: LocalBotApiManager) -> SharedLocalBotApiManager {
+    SharedLocalBotApiManager {
+        inner: std.sync.Shared.new_mutex(move manager)
+    }
+}
+
+/// Starts (or reuses) the shared Local Bot API server atomically under the lock.
+pub fn SharedLocalBotApiManager.ensure_started(
+    s: SharedLocalBotApiManager,
+) -> LocalEndpoint needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } fails { ManagerError } {
+    s.inner.with_mutex { mut mgr =>
+        mgr.start()?
+    }
+}
+
+/// Stops the shared Local Bot API server under the lock.
+pub fn SharedLocalBotApiManager.stop(
+    s: SharedLocalBotApiManager,
+    timeout_ms: u64,
+) -> StopOutcome needs { std.sys.Fs, std.sys.Process, std.Log } {
+    s.inner.with_mutex { mut mgr =>
+        mgr.stop(timeout_ms)
+    }
+}
+
+/// Releases the shared handle, stopping and closing the manager if this is the last owner.
+pub fn SharedLocalBotApiManager.release(
+    move s: SharedLocalBotApiManager,
+    timeout_ms: u64,
+) needs { std.sys.Fs, std.sys.Process, std.Log } {
+    let SharedLocalBotApiManager { inner } = s
+    std.sync.Shared.release_mutex_with(move inner) { move mgr =>
+        mgr.close(timeout_ms)
+    }
+}

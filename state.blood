@@ -1,0 +1,477 @@
+namespace tgcloud
+
+/// Persistence errors raised by `BackupStore`.
+@derive(Eq, Show)
+pub enum StateError {
+    Io { message: str }
+    CorruptState { message: str }
+    JobNotFound { job_id: str }
+}
+
+/// Lifecycle state for a queued backup job.
+@derive(Copy, Eq, Show, std.Json)
+pub enum JobStatus {
+    Queued
+    Running
+    RetryPending
+    Completed
+    Failed
+}
+
+/// Content and metadata fingerprint captured via streaming SHA-256.
+@derive(Eq, Show, std.Json)
+pub struct FileFingerprint {
+    pub resolved_path: str
+    pub file_size: u64
+    pub modified_ns: i64
+    pub inode: u64
+    pub inode_hi: u64
+    pub dev: u64
+    pub sha256_hex: str
+}
+
+/// Persistent record for one backup upload job.
+@derive(Eq, Show, std.Json)
+pub struct BackupJob {
+    pub id: str
+    pub chat_id: str
+    pub source_path: str
+    pub file_name: str
+    pub file_size: u64
+    pub modified_ns: i64
+    pub inode: u64
+    pub inode_hi: u64
+    pub dev: u64
+    pub sha256_hex: str
+    pub status: JobStatus
+    pub attempt_count: u64
+    pub next_retry_at_ns: u64
+    pub last_error: Option<str>
+    pub telegram_message_id: Option<i64>
+    pub telegram_file_id: Option<str>
+    pub telegram_file_unique_id: Option<str>
+    pub updated_at_ns: i64
+}
+
+/// On-disk JSON schema for TGCloud backup job tracking.
+@derive(Eq, Show, std.Json)
+pub struct BackupState {
+    pub schema_version: u64 = 1
+    pub next_seq: u64 = 1
+    pub jobs: Vec<BackupJob>
+}
+
+/// Counts of jobs by status.
+@derive(Copy, Eq, Show)
+pub struct JobSummary {
+    pub queued: u64 = 0
+    pub running: u64 = 0
+    pub retry_pending: u64 = 0
+    pub completed: u64 = 0
+    pub failed: u64 = 0
+}
+
+/// Result of attempting to enqueue a file for backup.
+@derive(Eq, Show)
+pub enum EnqueueOutcome {
+    Queued { job_id: str }
+    AlreadyQueued { job_id: str }
+    Deduplicated { existing_job_id: str, telegram_message_id: i64 }
+}
+
+priv const HASH_CHUNK_BYTES: u64 = 65_536
+
+priv fn basename_of(path: str) -> str {
+    let slash = loop (pos: u64 = 0, last: Option<u64> = .None) {
+        if pos >= path.len() { break last }
+        let next = path.find_from("/", pos) catch {
+            NotFound => break last
+        }
+        continue(next + 1, .Some(next))
+    }
+    if slash is .Some(idx) {
+        if idx + 1 < path.len() {
+            return path[(idx + 1)..]
+        }
+    }
+    path.clone()
+}
+
+/// Computes a streaming SHA-256 fingerprint using a fixed 64 KiB buffer,
+/// verifying metadata stability between open and EOF.
+pub fn fingerprint_file(path: str) -> FileFingerprint needs { std.sys.Fs } fails { BotApiError } {
+    let resolved = std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => fail BotApiError.FileNotFound { path }
+            _ => fail BotApiError.Io { message: "failed to resolve '$path': $kind" }
+        }
+    }
+    let fd = std.sys.Fs.open(resolved, .Read) catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => fail BotApiError.FileNotFound { path }
+            _ => fail BotApiError.Io { message: "failed to open '$path': $kind" }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let before = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, path } => fail BotApiError.Io {
+            message: "failed to stat '$path': $kind"
+        }
+    }
+    if !(before.kind is .File) {
+        fail BotApiError.BadRequest {
+            description: "backup source '$resolved' is not a regular file"
+        }
+    }
+    if before.len > MAX_LOCAL_UPLOAD_BYTES {
+        fail BotApiError.FileTooLarge {
+            path: resolved
+            size: before.len
+            max_size: MAX_LOCAL_UPLOAD_BYTES
+        }
+    }
+
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
+    loop () {
+        chunk.clear()
+        let n = std.sys.Fs.read_some(fd, mut chunk) catch {
+            std.sys.IoError { kind, path } => fail BotApiError.Io {
+                message: "failed to read '$path': $kind"
+            }
+        }
+        if n == 0 { break }
+        hasher.update(chunk)
+    }
+
+    let after = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, path } => fail BotApiError.Io {
+            message: "failed to re-stat '$path': $kind"
+        }
+    }
+    if after.len != before.len || after.modified.ns != before.modified.ns {
+        fail BotApiError.FileChangedDuringUpload { path: resolved }
+    }
+    let digest = hasher.finish()
+    FileFingerprint {
+        resolved_path: resolved
+        file_size: after.len
+        modified_ns: after.modified.ns
+        inode: after.inode
+        inode_hi: after.inode_hi
+        dev: after.dev
+        sha256_hex: std.enc.hex_32(digest)
+    }
+}
+
+/// Checks whether the file on disk still matches `fp`.
+pub fn verify_file_unchanged(fp: FileFingerprint) needs { std.sys.Fs } fails { BotApiError } {
+    let st = std.sys.Fs.stat(fp.resolved_path) catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => fail BotApiError.FileNotFound { path }
+            _ => fail BotApiError.Io { message: "failed to stat '$path': $kind" }
+        }
+    }
+    if !(st.kind is .File) {
+        fail BotApiError.FileChangedDuringUpload { path: fp.resolved_path.clone() }
+    }
+    if st.len != fp.file_size ||
+        st.modified.ns != fp.modified_ns ||
+        st.inode != fp.inode ||
+        st.inode_hi != fp.inode_hi ||
+        st.dev != fp.dev {
+        fail BotApiError.FileChangedDuringUpload { path: fp.resolved_path.clone() }
+    }
+}
+
+/// Extracts a `FileFingerprint` view of a job's recorded source metadata.
+pub fn BackupJob.fingerprint(j: BackupJob) -> FileFingerprint {
+    FileFingerprint {
+        resolved_path: j.source_path.clone()
+        file_size: j.file_size
+        modified_ns: j.modified_ns
+        inode: j.inode
+        inode_hi: j.inode_hi
+        dev: j.dev
+        sha256_hex: j.sha256_hex.clone()
+    }
+}
+
+/// Crash-safe persistent store of TGCloud backup jobs backed by atomic `fsync` writes.
+pub struct BackupStore {
+    priv path: str
+    priv state: BackupState
+}
+
+/// Opens an existing job store (recovering any interrupted `Running` jobs to
+/// `RetryPending`) or initializes a fresh empty store.
+pub fn BackupStore.open(path: str) -> BackupStore needs { std.sys.Fs, std.sys.Clock } fails { StateError } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { kind, path } => fail StateError.Io {
+            message: "failed to check state file '$path': $kind"
+        }
+    }
+    if !exists {
+        return BackupStore {
+            path: path.clone()
+            state: BackupState {
+                schema_version: 1
+                next_seq: 1
+                jobs: []
+            }
+        }
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path } => fail StateError.Io {
+            message: "failed to read state file '$path': $kind"
+        }
+        std.Malformed { .. } => fail StateError.CorruptState {
+            message: "state file '$path' is not valid UTF-8"
+        }
+    }
+    let state = std.json.decode<BackupState>(text) catch {
+        std.json.Bad { .. } => fail StateError.CorruptState {
+            message: "state file '$path' contains invalid JSON"
+        }
+    }
+    if state.schema_version != 1 {
+        fail StateError.CorruptState {
+            message: "unsupported backup state schema_version ${state.schema_version}"
+        }
+    }
+    let store = BackupStore { path: path.clone(), state }
+    let recovered = false
+    let now_wall = std.sys.Clock.wall().ns
+    for job in mut store.state.jobs {
+        if job.status is .Running {
+            job.status = .RetryPending
+            job.next_retry_at_ns = 0
+            job.last_error = .Some("recovered from interrupted run")
+            job.updated_at_ns = now_wall
+            recovered = true
+        }
+    }
+    if recovered {
+        store.save()?
+    }
+    store
+}
+
+/// Durably saves the backup state using atomic write + `fsync` + rename.
+pub fn BackupStore.save(s: BackupStore) needs { std.sys.Fs } fails { StateError } {
+    let parent_opt: Option<str> = (try std.path.parent(s.path)).ok()
+    if parent_opt is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind, path } => fail StateError.Io {
+                message: "failed to create state directory '$path': $kind"
+            }
+        }
+    }
+    let encoded = std.json.encode_pretty(s.state)
+    std.sys.Fs.write(s.path, std.bytes.of_str(encoded)) catch {
+        std.sys.IoError { kind, path } => fail StateError.Io {
+            message: "failed to save state file '$path': $kind"
+        }
+    }
+}
+
+/// Finds an already-completed job with identical content hash and size for `chat_id`.
+pub fn BackupStore.find_completed_duplicate(
+    s: BackupStore,
+    chat_id: str,
+    sha256_hex: str,
+    file_size: u64,
+) -> Option<(str, i64)> {
+    for job in s.state.jobs {
+        if job.status is .Completed &&
+            job.chat_id == chat_id &&
+            job.sha256_hex == sha256_hex &&
+            job.file_size == file_size {
+            if job.telegram_message_id is .Some(mid) {
+                return .Some((job.id.clone(), mid))
+            }
+        }
+    }
+    .None
+}
+
+/// Enqueues a file for backup, fingerprinting it first and deduplicating against
+/// already-completed or pending jobs. Persists immediately before returning.
+pub fn BackupStore.enqueue_file(
+    mut s: BackupStore,
+    chat_id: str,
+    path: str,
+) -> EnqueueOutcome needs { std.sys.Fs, std.sys.Clock } fails { StateError, BotApiError } {
+    let fp = fingerprint_file(path)?
+    if s.find_completed_duplicate(chat_id, fp.sha256_hex, fp.file_size) is .Some((existing_id, mid)) {
+        return .Deduplicated {
+            existing_job_id: existing_id
+            telegram_message_id: mid
+        }
+    }
+    for job in s.state.jobs {
+        let active = match job.status {
+            .Queued | .Running | .RetryPending => true
+            .Completed | .Failed => false
+        }
+        if active &&
+            job.chat_id == chat_id &&
+            job.source_path == fp.resolved_path &&
+            job.sha256_hex == fp.sha256_hex {
+            return .AlreadyQueued { job_id: job.id.clone() }
+        }
+    }
+    let job_id = "job-${s.state.next_seq}"
+    s.state.next_seq += 1
+    let file_name = basename_of(fp.resolved_path).clone()
+    let job = BackupJob {
+        id: job_id.clone()
+        chat_id: chat_id.clone()
+        source_path: fp.resolved_path
+        file_name
+        file_size: fp.file_size
+        modified_ns: fp.modified_ns
+        inode: fp.inode
+        inode_hi: fp.inode_hi
+        dev: fp.dev
+        sha256_hex: fp.sha256_hex
+        status: .Queued
+        attempt_count: 0
+        next_retry_at_ns: 0
+        last_error: .None
+        telegram_message_id: .None
+        telegram_file_id: .None
+        telegram_file_unique_id: .None
+        updated_at_ns: std.sys.Clock.wall().ns
+    }
+    s.state.jobs.push(move job)
+    s.save()?
+    .Queued { job_id }
+}
+
+/// Returns the index of `job_id` inside `s.state.jobs`.
+priv fn find_job_index(s: BackupStore, job_id: str) -> u64 fails { StateError } {
+    for i in 0..s.state.jobs.len() {
+        if s.state.jobs[i].id == job_id {
+            return i
+        }
+    }
+    fail StateError.JobNotFound { job_id: job_id.clone() }
+}
+
+/// Persists a job as `Running` before performing its network upload.
+pub fn BackupStore.mark_running(
+    mut s: BackupStore,
+    job_id: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { StateError } {
+    let idx = find_job_index(s, job_id)?
+    s.state.jobs[idx].status = .Running
+    s.state.jobs[idx].attempt_count += 1
+    s.state.jobs[idx].updated_at_ns = std.sys.Clock.wall().ns
+    s.save()?
+}
+
+/// Persists a job as `Completed` with its confirmed Telegram message identifier.
+pub fn BackupStore.mark_completed(
+    mut s: BackupStore,
+    job_id: str,
+    doc: SentDocument,
+) needs { std.sys.Fs, std.sys.Clock } fails { StateError } {
+    let idx = find_job_index(s, job_id)?
+    s.state.jobs[idx].status = .Completed
+    s.state.jobs[idx].telegram_message_id = .Some(doc.message_id)
+    s.state.jobs[idx].telegram_file_id = doc.file_id.clone()
+    s.state.jobs[idx].telegram_file_unique_id = doc.file_unique_id.clone()
+    s.state.jobs[idx].last_error = .None
+    s.state.jobs[idx].next_retry_at_ns = 0
+    s.state.jobs[idx].updated_at_ns = std.sys.Clock.wall().ns
+    s.save()?
+}
+
+/// Persists a job as `RetryPending` with an error summary and earliest next attempt time.
+pub fn BackupStore.mark_retry_pending(
+    mut s: BackupStore,
+    job_id: str,
+    error_message: str,
+    next_retry_at_ns: u64,
+) needs { std.sys.Fs, std.sys.Clock } fails { StateError } {
+    let idx = find_job_index(s, job_id)?
+    s.state.jobs[idx].status = .RetryPending
+    s.state.jobs[idx].last_error = .Some(error_message.clone())
+    s.state.jobs[idx].next_retry_at_ns = next_retry_at_ns
+    s.state.jobs[idx].updated_at_ns = std.sys.Clock.wall().ns
+    s.save()?
+}
+
+/// Persists a job as permanently `Failed` without further automatic retries.
+pub fn BackupStore.mark_failed(
+    mut s: BackupStore,
+    job_id: str,
+    error_message: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { StateError } {
+    let idx = find_job_index(s, job_id)?
+    s.state.jobs[idx].status = .Failed
+    s.state.jobs[idx].last_error = .Some(error_message.clone())
+    s.state.jobs[idx].updated_at_ns = std.sys.Clock.wall().ns
+    s.save()?
+}
+
+/// Updates a job's recorded fingerprint after detecting a source file modification.
+pub fn BackupStore.refresh_fingerprint(
+    mut s: BackupStore,
+    job_id: str,
+    fp: FileFingerprint,
+) needs { std.sys.Fs, std.sys.Clock } fails { StateError } {
+    let idx = find_job_index(s, job_id)?
+    s.state.jobs[idx].file_size = fp.file_size
+    s.state.jobs[idx].modified_ns = fp.modified_ns
+    s.state.jobs[idx].inode = fp.inode
+    s.state.jobs[idx].inode_hi = fp.inode_hi
+    s.state.jobs[idx].dev = fp.dev
+    s.state.jobs[idx].sha256_hex = fp.sha256_hex.clone()
+    s.state.jobs[idx].updated_at_ns = std.sys.Clock.wall().ns
+    s.save()?
+}
+
+/// Returns IDs of jobs ready to run at monotonic timestamp `now_ns`.
+pub fn BackupStore.due_job_ids(s: BackupStore, now_ns: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for job in s.state.jobs {
+        let ready = match job.status {
+            .Queued => true
+            .RetryPending => job.next_retry_at_ns <= now_ns
+            .Running | .Completed | .Failed => false
+        }
+        if ready {
+            out.push(job.id.clone())
+        }
+    }
+    out
+}
+
+/// Clones a snapshot of a single job by ID.
+pub fn BackupStore.job_by_id(s: BackupStore, job_id: str) -> BackupJob fails { StateError } {
+    let idx = find_job_index(s, job_id)?
+    s.state.jobs[idx].clone()
+}
+
+/// Borrows the slice of all recorded jobs.
+pub fn BackupStore.jobs_view(s: BackupStore) -> [BackupJob] from { s } {
+    s.state.jobs.view_of()
+}
+
+/// Computes aggregate counts across all recorded jobs.
+pub fn BackupStore.summary(s: BackupStore) -> JobSummary {
+    let sum = JobSummary {}
+    for job in s.state.jobs {
+        match job.status {
+            .Queued => sum.queued += 1
+            .Running => sum.running += 1
+            .RetryPending => sum.retry_pending += 1
+            .Completed => sum.completed += 1
+            .Failed => sum.failed += 1
+        }
+    }
+    sum
+}

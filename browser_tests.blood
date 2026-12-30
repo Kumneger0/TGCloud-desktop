@@ -1,0 +1,213 @@
+namespace tgcloud
+
+priv fn make_test_job(
+    id: str,
+    path: str,
+    name: str,
+    size: u64,
+    modified_ns: i64,
+    status: JobStatus,
+    msg_id: Option<i64>,
+    sha: str,
+    updated_at_ns: i64,
+) -> BackupJob {
+    BackupJob {
+        id: id.clone()
+        chat_id: "-100111"
+        source_path: path.clone()
+        file_name: name.clone()
+        file_size: size
+        modified_ns
+        inode: 1
+        inode_hi: 0
+        dev: 1
+        sha256_hex: sha.clone()
+        status
+        attempt_count: 1
+        next_retry_at_ns: 0
+        last_error: .None
+        telegram_message_id: msg_id
+        telegram_file_id: .None
+        telegram_file_unique_id: .None
+        updated_at_ns
+    }
+}
+
+test "classify_file_category maps extensions and folders accurately" {
+    assert classify_file_category("Photos", true) == .Dir
+    assert classify_file_category("shot.PNG", false) == .Image
+    assert classify_file_category("clip.mp4", false) == .Video
+    assert classify_file_category("song.flac", false) == .Audio
+    assert classify_file_category("report.pdf", false) == .Pdf
+    assert classify_file_category("backup.tar.gz", false) == .Archive
+    assert classify_file_category("main.blood", false) == .Code
+    assert classify_file_category("notes.md", false) == .Document
+    assert classify_file_category("blob", false) == .Other
+    assert classify_file_category(".bashrc", false) == .Other
+}
+
+test "format_relative_time formats coarse elapsed intervals" {
+    let now: i64 = 1_700_000_000_000_000_000
+    assert format_relative_time(0, now) == "—"
+    assert format_relative_time(now, 0) == "—"
+    assert format_relative_time(now - 20_000_000_000, now) == "Just now"
+    assert format_relative_time(now - 300_000_000_000, now) == "5m ago"
+    assert format_relative_time(now - 7_200_000_000_000, now) == "2h ago"
+    assert format_relative_time(now - 259_200_000_000_000, now) == "3d ago"
+    assert format_relative_time(now - 5_184_000_000_000_000, now) == "2mo ago"
+    assert format_relative_time(now - 63_072_000_000_000_000, now) == "2y ago"
+}
+
+test "build_breadcrumbs anchors Home and absolute paths" {
+    let c1 = build_breadcrumbs("/home/alice", "/home/alice")
+    assert c1.len() == 1
+    assert c1[0].label == "Home"
+    assert c1[0].path == "/home/alice"
+
+    let c2 = build_breadcrumbs("/home/alice/Documents/Work/", "/home/alice")
+    assert c2.len() == 3
+    assert c2[0].label == "Home"
+    assert c2[1].label == "Documents"
+    assert c2[1].path == "/home/alice/Documents"
+    assert c2[2].label == "Work"
+    assert c2[2].path == "/home/alice/Documents/Work"
+
+    let c3 = build_breadcrumbs("/var/log", "/home/alice")
+    assert c3.len() == 3
+    assert c3[0].label == "/"
+    assert c3[1].label == "var"
+    assert c3[1].path == "/var"
+    assert c3[2].label == "log"
+    assert c3[2].path == "/var/log"
+
+    assert parent_dir_of("/") == .None
+    assert parent_dir_of("/var/log") == .Some("/var")
+}
+
+test "list_directory filters, sorts folders-first, and computes inline sync badges" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-browser-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let root = td.path()
+        let sub = td.join("Docs")?
+        std.sys.Fs.make_dir_all(sub)?
+
+        let synced_path = td.join("alpha.pdf")?
+        let changed_path = td.join("beta.txt")?
+        let queued_path = td.join("gamma.png")?
+        let failed_path = td.join("delta.zip")?
+        let local_path = td.join("zeta.bin")?
+        let hidden_path = td.join(".secret")?
+        let nested_path = std.path.join(sub, "inside.md")
+
+        std.sys.Fs.write(synced_path, std.bytes.of_str("123456"))?
+        std.sys.Fs.write(changed_path, std.bytes.of_str("changed-bytes"))?
+        std.sys.Fs.write(queued_path, std.bytes.of_str("png"))?
+        std.sys.Fs.write(failed_path, std.bytes.of_str("zip"))?
+        std.sys.Fs.write(local_path, std.bytes.of_str("0123456789abcdef"))?
+        std.sys.Fs.write(hidden_path, std.bytes.of_str("h"))?
+        std.sys.Fs.write(nested_path, std.bytes.of_str("doc"))?
+
+        let synced_stat = std.sys.Fs.stat(synced_path)?
+        let jobs: Vec<BackupJob> = [
+            make_test_job("j1", synced_path, "alpha.pdf", 6, synced_stat.modified.ns, .Completed, .Some(42), "sha1", 100),
+            make_test_job("j2", changed_path, "beta.txt", 3, 1, .Completed, .Some(43), "sha2", 110),
+            make_test_job("j3", queued_path, "gamma.png", 3, 0, .Queued, .None, "sha3", 120),
+            make_test_job("j4", failed_path, "delta.zip", 3, 0, .Failed, .None, "sha4", 130),
+            make_test_job("j5", nested_path, "inside.md", 3, 0, .Completed, .Some(44), "sha5", 140),
+        ]
+
+        // Default list excludes dotfiles, puts Docs first, then files sorted A-Z.
+        let entries: Vec<BrowserEntry> = match list_directory(root, false, "", .Name, true, jobs.view_of()) {
+            .Ok(list) => list
+            .Err(_) => {
+                assert false
+                []
+            }
+        }
+        assert entries.len() == 6
+        assert entries[0].name == "Docs"
+        assert entries[0].is_dir
+        assert entries[0].sync_badge == .FolderSynced { count: 1 }
+        assert entries[1].name == "alpha.pdf"
+        assert entries[1].sync_badge == .Synced { msg_id: 42 }
+        assert entries[2].name == "beta.txt"
+        assert entries[2].sync_badge == .Changed
+        assert entries[3].name == "delta.zip"
+        assert entries[3].sync_badge == .Failed
+        assert entries[4].name == "gamma.png"
+        assert entries[4].sync_badge == .Queued
+        assert entries[5].name == "zeta.bin"
+        assert entries[5].sync_badge == .Local
+
+        // Hidden toggle reveals .secret.
+        let with_hidden = match list_directory(root, true, "", .Name, true, jobs.view_of()) {
+            .Ok(list) => list
+            .Err(_) => []
+        }
+        assert with_hidden.len() == 7
+
+        // Case-insensitive search narrows to matching filenames.
+        let filtered = match list_directory(root, false, "ALPHA", .Name, true, jobs.view_of()) {
+            .Ok(list) => list
+            .Err(_) => []
+        }
+        assert filtered.len() == 1
+        assert filtered[0].name == "alpha.pdf"
+
+        // Descending size sort still keeps Docs folder first, then zeta.bin (16 B).
+        let by_size = match list_directory(root, false, "", .Size, false, jobs.view_of()) {
+            .Ok(list) => list
+            .Err(_) => []
+        }
+        assert by_size[0].name == "Docs"
+        assert by_size[1].name == "zeta.bin"
+    }
+}
+
+test "list_vault_entries deduplicates completed jobs and filters by query" {
+    let jobs: Vec<BackupJob> = [
+        make_test_job("j1", "/tmp/a.pdf", "a.pdf", 10, 0, .Completed, .Some(10), "sha_a1", 100),
+        make_test_job("j2", "/tmp/a.pdf", "a.pdf", 20, 0, .Completed, .Some(11), "sha_a2", 200),
+        make_test_job("j3", "/tmp/b.txt", "b.txt", 30, 0, .Failed, .None, "sha_b", 300),
+        make_test_job("j4", "/tmp/c.png", "c.png", 40, 0, .Completed, .Some(12), "sha_c", 400),
+    ]
+    let vault = list_vault_entries("", .Name, true, jobs.view_of())
+    assert vault.len() == 2
+    assert vault[0].name == "a.pdf"
+    assert vault[0].sync_badge == .Synced { msg_id: 11 }
+    assert vault[0].size == 20
+    assert vault[1].name == "c.png"
+    assert total_completed_bytes(jobs.view_of()) == 60
+
+    let q = list_vault_entries("C.PNG", .Name, true, jobs.view_of())
+    assert q.len() == 1
+    assert q[0].name == "c.png"
+}
+
+test "expand_selection_to_files expands nested folders and enforces bounds" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-expand-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let top_file = td.join("top.txt")?
+        let dir1 = td.join("dir1")?
+        let dir2 = std.path.join(dir1, "deep")
+        std.sys.Fs.make_dir_all(dir2)?
+        let f1 = std.path.join(dir1, "one.txt")
+        let f2 = std.path.join(dir2, "two.txt")
+        std.sys.Fs.write(top_file, std.bytes.of_str("t"))?
+        std.sys.Fs.write(f1, std.bytes.of_str("1"))?
+        std.sys.Fs.write(f2, std.bytes.of_str("2"))?
+
+        let all = expand_selection_to_files([top_file.clone(), dir1.clone()], 10, 4)
+        assert all.len() == 3
+
+        let depth_limited = expand_selection_to_files([dir1.clone()], 10, 1)
+        assert depth_limited.len() == 1
+
+        let count_limited = expand_selection_to_files([top_file, dir1], 2, 4)
+        assert count_limited.len() == 2
+    }
+}

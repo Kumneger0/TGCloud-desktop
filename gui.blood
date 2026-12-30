@@ -1,0 +1,1555 @@
+namespace tgcloud
+
+/// Messages driving the TGCloud A1 Cloud Drive native desktop window.
+pub enum GuiMsg {
+    NavigatePlace(str)
+    NavigateDir(str)
+    NavigateUp
+    RefreshDir
+    EditSearch(ui.FieldChange)
+    ClearSearch
+    SetViewMode(u64)
+    CycleSort
+    ToggleSortDir
+    ToggleHidden
+    ToggleSelect(str)
+    SelectAllVisible
+    ClearSelection
+    BackupSelected
+    PickFiles
+    EditPath(ui.FieldChange)
+    AddManualPath
+    ToggleTheme
+    OpenTransfers
+    CloseTransfers
+    OpenSettings
+    CloseSettings
+    DismissBanner
+    RequestVerify
+    ExecuteVerify
+    RequestBackup
+    ExecuteBackup
+    RefreshJobs
+    EditChannel(ui.FieldChange)
+    EditDataDir(ui.FieldChange)
+    EditTempDir(ui.FieldChange)
+    EditPort(ui.FieldChange)
+    EditApiId(ui.FieldChange)
+    EditApiHash(ui.FieldChange)
+    EditBotToken(ui.FieldChange)
+    ApplySettings
+}
+
+/// Complete state for the TGCloud A1 Cloud Drive desktop application.
+/// Secrets are kept solely inside `std.Redacted<str>` and are never copied into
+/// plaintext `ui.TextField` values.
+pub struct GuiState {
+    pub dark_mode: bool = true
+    pub places: Vec<QuickPlace> = []
+    pub active_place_id: str = "home"
+    pub in_vault_view: bool = false
+    pub home_dir: str = ""
+    pub current_dir: str = ""
+    pub entries: Vec<BrowserEntry> = []
+    pub browser_error: Option<str> = .None
+    pub selected_paths: Vec<str> = []
+    pub search_field: ui.TextField = ui.TextField {}
+    pub view_mode: ViewMode = .List
+    pub sort_by: SortField = .Name
+    pub sort_asc: bool = true
+    pub show_hidden: bool = false
+    pub now_wall_ns: i64 = 0
+    pub show_banner: bool = true
+    pub transfers_open: bool = false
+    pub settings_open: bool = false
+    pub binary_ok: bool = false
+    pub binary_status: str = "Checking Local Bot API binary..."
+    pub server_status: str = "Idle"
+    pub status_banner: str = "Ready. Browse your files and select items to back up."
+    pub status_tone: ui.kit.BadgeTone = .Neutral
+    pub busy: bool = false
+    pub verified_bot: Option<str> = .None
+    pub verified_channel: Option<str> = .None
+    pub path_field: ui.TextField = ui.TextField {}
+    pub channel_field: ui.TextField = ui.TextField {}
+    pub data_dir_field: ui.TextField = ui.TextField {}
+    pub temp_dir_field: ui.TextField = ui.TextField {}
+    pub port_field: ui.TextField = ui.TextField {}
+    pub api_id_field: ui.TextField = ui.TextField {}
+    pub api_hash_field: ui.TextField = ui.TextField {}
+    pub bot_token_field: ui.TextField = ui.TextField {}
+    pub api_hash_secret: std.Redacted<str>
+    pub bot_token_secret: std.Redacted<str>
+    pub state_file: str = ""
+    pub jobs: Vec<BackupJob> = []
+    pub summary: JobSummary = JobSummary {}
+}
+
+/// Formats a byte count into a compact human-readable label (B / KiB / MiB / GiB).
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1_024 {
+        return "$bytes B"
+    }
+    if bytes < 1_048_576 {
+        let kib = bytes / 1_024
+        return "$kib KiB"
+    }
+    if bytes < 1_073_741_824 {
+        let mib = bytes / 1_048_576
+        return "$mib MiB"
+    }
+    let gib = bytes / 1_073_741_824
+    "$gib GiB"
+}
+
+priv fn app_theme(dark: bool) -> ui.Theme {
+    if dark { ui.Theme.dark() } else { ui.Theme.light() }
+}
+
+priv fn make_field_with(text: str) -> ui.TextField {
+    let f = ui.TextField {}
+    if !text.is_empty() {
+        f.set(text)
+    }
+    f
+}
+
+priv fn is_selected(s: GuiState, path: str) -> bool {
+    for p in s.selected_paths {
+        if p == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn remove_selected(mut s: GuiState, path: str) {
+    let next: Vec<str> = []
+    for p in s.selected_paths {
+        if p != path {
+            next.push(p.clone())
+        }
+    }
+    s.selected_paths = move next
+}
+
+priv fn show_status(mut s: GuiState, msg: str, tone: ui.kit.BadgeTone) {
+    s.status_banner = msg.clone()
+    s.status_tone = tone
+    s.show_banner = true
+}
+
+priv fn refresh_browser_entries(mut s: GuiState) needs { std.sys.Fs, std.sys.Clock } {
+    s.now_wall_ns = std.sys.Clock.wall().ns
+    if s.in_vault_view {
+        s.browser_error = .None
+        s.entries = list_vault_entries(s.search_field.value, s.sort_by, s.sort_asc, s.jobs.view_of())
+        return
+    }
+    if s.current_dir.is_empty() {
+        s.entries = []
+        s.browser_error = .Some("No folder selected.")
+        return
+    }
+    match list_directory(
+        s.current_dir,
+        s.show_hidden,
+        s.search_field.value,
+        s.sort_by,
+        s.sort_asc,
+        s.jobs.view_of(),
+    ) {
+        .Ok(list) => {
+            s.entries = move list
+            s.browser_error = .None
+        }
+        .Err(err) => {
+            s.entries = []
+            s.browser_error = .Some(err)
+        }
+    }
+}
+
+priv fn load_jobs_into_state(mut s: GuiState) needs { std.sys.Fs, std.sys.Clock } {
+    if s.state_file.is_empty() {
+        s.jobs = []
+        s.summary = JobSummary {}
+        return
+    }
+    let store = BackupStore.open(s.state_file) catch {
+        err => {
+            show_status(mut s, "Failed to load job store: $err", .Danger)
+            return
+        }
+    }
+    s.summary = store.summary()
+    let fresh: Vec<BackupJob> = []
+    for j in store.jobs_view() {
+        fresh.push(j.clone())
+    }
+    s.jobs = move fresh
+}
+
+/// Builds the initial `GuiState` from an explicit config snapshot (used by tests)
+/// without ever echoing secret values into visible text fields.
+priv fn init_gui_state_from_config(move cfg: AppConfig, binary_ok: bool, move binary_status: str) -> GuiState {
+    let api_id_text = if cfg.server.api_id > 0 { "${cfg.server.api_id}" } else { "" }
+    let port_text = "${cfg.server.port}"
+    GuiState {
+        binary_ok
+        binary_status
+        channel_field: make_field_with(cfg.channel_id)
+        data_dir_field: make_field_with(cfg.server.data_dir)
+        temp_dir_field: make_field_with(cfg.server.temp_dir)
+        port_field: make_field_with(port_text)
+        api_id_field: make_field_with(api_id_text)
+        api_hash_secret: cfg.server.api_hash
+        bot_token_secret: cfg.bot_token
+        state_file: cfg.state_file
+    }
+}
+
+/// Loads initial GUI state from the host environment, optional `config.toml`/`.env`,
+/// bundled server binary, persisted `BackupStore`, and the user's home directory.
+pub fn init_gui_state() -> GuiState needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let bin_check = try {
+        let bin = resolve_server_binary(.None)?
+        let ver = verify_server_binary(bin)?
+        (bin, ver)
+    }
+    let (binary_ok, binary_status) = match bin_check {
+        .Ok(pair) => (true, "${pair.1} (${pair.0})")
+        .Err(err) => (false, "Binary unavailable: $err")
+    }
+
+    let api_id_str = std.sys.Env.var_non_empty("TELEGRAM_API_ID") ?? ""
+    let api_hash_raw = std.sys.Env.var_non_empty("TELEGRAM_API_HASH") ?? ""
+    let bot_token_raw = std.sys.Env.var_non_empty("TGCLOUD_BOT_TOKEN") ?? ""
+    let channel_id = std.sys.Env.var_non_empty("TGCLOUD_CHANNEL_ID") ?? ""
+    let data_dir = std.sys.Env.var_non_empty("TGCLOUD_DATA_DIR") ?? default_data_root()
+    let temp_dir = std.sys.Env.var_non_empty("TGCLOUD_TEMP_DIR") ?? default_temp_root()
+    let port_str = std.sys.Env.var_non_empty("TGCLOUD_PORT") ?? "0"
+    let state_file = std.sys.Env.var_non_empty("TGCLOUD_STATE_FILE") ?? std.path.join(data_dir, "backup-jobs.json")
+    let home_dir = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let places = detect_quick_places()
+
+    let has_env_creds = !api_id_str.is_empty() && !api_hash_raw.is_empty() && !bot_token_raw.is_empty() && !channel_id.is_empty()
+    let (banner, tone): (str, ui.kit.BadgeTone) = if !binary_ok {
+        ("Local Bot API binary not found. Run tools/build-local-bot-api.sh.", .Danger)
+    } else if has_env_creds {
+        ("Credentials loaded (secrets redacted). Select files or folders to back up.", .Accent)
+    } else {
+        ("Ready. Add missing credentials in Settings or via environment variables.", .Warn)
+    }
+
+    let s = GuiState {
+        places
+        active_place_id: "home"
+        home_dir: home_dir.clone()
+        current_dir: home_dir
+        binary_ok
+        binary_status
+        status_banner: banner
+        status_tone: tone
+        channel_field: make_field_with(channel_id)
+        data_dir_field: make_field_with(data_dir)
+        temp_dir_field: make_field_with(temp_dir)
+        port_field: make_field_with(port_str)
+        api_id_field: make_field_with(api_id_str)
+        api_hash_secret: std.Redacted.new(move api_hash_raw)
+        bot_token_secret: std.Redacted.new(move bot_token_raw)
+        state_file
+    }
+
+    if (try load_app_config(.Some("config.toml"), .Some(".env"))).ok() is .Some(cfg) {
+        s.channel_field.set(cfg.channel_id)
+        s.data_dir_field.set(cfg.server.data_dir)
+        s.temp_dir_field.set(cfg.server.temp_dir)
+        s.port_field.set("${cfg.server.port}")
+        s.api_id_field.set("${cfg.server.api_id}")
+        s.api_hash_secret = cfg.server.api_hash
+        s.bot_token_secret = cfg.bot_token
+        s.state_file = cfg.state_file
+        s.status_banner = "Configuration loaded (secrets redacted). Select files to back up."
+        s.status_tone = .Accent
+    } else {
+        let user_cfg = default_config_path()
+        let partial_snap = (try config.Loader.new().with_toml_file(user_cfg, true).with_toml_file("config.toml", true).with_dotenv_file(".env", true).finish()).ok()
+        if partial_snap is .Some(snap) {
+            if snap.get_str("TGCLOUD_CHANNEL_ID") is .Some(v) && !v.trim().is_empty() && s.channel_field.value.is_empty() {
+                s.channel_field.set(v.trim())
+            }
+            if snap.get_str("TELEGRAM_API_ID") is .Some(v) && !v.trim().is_empty() && s.api_id_field.value.is_empty() {
+                s.api_id_field.set(v.trim())
+            }
+            if snap.get_str("TELEGRAM_API_HASH") is .Some(v) && !v.trim().is_empty() && s.api_hash_secret.expose().is_empty() {
+                s.api_hash_secret = std.Redacted.new(v.trim())
+            }
+            if snap.get_str("TGCLOUD_BOT_TOKEN") is .Some(v) && !v.trim().is_empty() && s.bot_token_secret.expose().is_empty() {
+                s.bot_token_secret = std.Redacted.new(v.trim())
+            }
+            if snap.get_str("TGCLOUD_DATA_DIR") is .Some(v) && !v.trim().is_empty() {
+                s.data_dir_field.set(v.trim())
+            }
+            if snap.get_str("TGCLOUD_TEMP_DIR") is .Some(v) && !v.trim().is_empty() {
+                s.temp_dir_field.set(v.trim())
+            }
+            if snap.get_str("TGCLOUD_PORT") is .Some(v) && !v.trim().is_empty() {
+                s.port_field.set(v.trim())
+            }
+            if snap.get_str("TGCLOUD_STATE_FILE") is .Some(v) && !v.trim().is_empty() {
+                s.state_file = v.trim()
+            }
+        }
+    }
+
+    load_jobs_into_state(mut s)
+    refresh_browser_entries(mut s)
+    s
+}
+
+priv fn format_config_error(err: ConfigError) -> str {
+    match err {
+        .MissingCredential { field, .. } => match field {
+            "bot_token" => "Bot token missing: open Settings to enter your Bot Token, or set TGCLOUD_BOT_TOKEN."
+            "api_id" => "Telegram API ID missing: open Settings to enter your API ID, or set TELEGRAM_API_ID."
+            "api_hash" => "Telegram API Hash missing: open Settings to enter your API Hash, or set TELEGRAM_API_HASH."
+            "channel_id" => "Channel ID missing: open Settings to enter your Channel ID (e.g. -100...), or set TGCLOUD_CHANNEL_ID."
+            _ => "Missing required setting: $field. Open Settings to configure it."
+        }
+        .InvalidValue { field, message } => "Invalid $field: $message"
+        .DisallowedHost { host, message } => "Disallowed host '$host': $message"
+        .LoadFailed { message } => message.clone()
+    }
+}
+
+/// Moves any newly typed secret overrides from plaintext text fields into
+/// `std.Redacted` storage and clears the visible fields.
+priv fn absorb_pending_secrets(mut s: GuiState) {
+    let new_hash = s.api_hash_field.value.trim()
+    if !new_hash.is_empty() {
+        s.api_hash_secret = std.Redacted.new(new_hash)
+        s.api_hash_field.set("")
+    }
+    let new_tok = s.bot_token_field.value.trim()
+    if !new_tok.is_empty() {
+        s.bot_token_secret = std.Redacted.new(new_tok)
+        s.bot_token_field.set("")
+    }
+}
+
+priv fn build_config_from_gui(s: GuiState) -> AppConfig fails { ConfigError } {
+    let api_id_raw = s.api_id_field.value.trim()
+    let api_id = if api_id_raw.is_empty() {
+        0i64
+    } else {
+        std.num.parse_i64(api_id_raw) catch {
+            std.Malformed { .. } | std.Overflow => fail ConfigError.InvalidValue {
+                field: "api_id"
+                message: "API ID must be a positive integer"
+            }
+        }
+    }
+    let port_raw = s.port_field.value.trim()
+    let port_u64 = if port_raw.is_empty() {
+        0u64
+    } else {
+        std.num.parse_u64(port_raw) catch {
+            std.Malformed { .. } | std.Overflow => fail ConfigError.InvalidValue {
+                field: "port"
+                message: "Port must be between 0 and 65535"
+            }
+        }
+    }
+    if port_u64 > 65535 {
+        fail ConfigError.InvalidValue {
+            field: "port"
+            message: "Port must be between 0 and 65535"
+        }
+    }
+    let data_dir = s.data_dir_field.value.trim()
+    let temp_dir = s.temp_dir_field.value.trim()
+    let channel_id = s.channel_field.value.trim()
+    let pending_hash = s.api_hash_field.value.trim()
+    let api_hash = if !pending_hash.is_empty() {
+        std.Redacted.new(pending_hash)
+    } else {
+        s.api_hash_secret.clone()
+    }
+    let pending_tok = s.bot_token_field.value.trim()
+    let bot_token = if !pending_tok.is_empty() {
+        std.Redacted.new(pending_tok)
+    } else {
+        s.bot_token_secret.clone()
+    }
+    let state_file = if s.state_file.is_empty() && !data_dir.is_empty() {
+        std.path.join(data_dir, "backup-jobs.json")
+    } else {
+        s.state_file.clone()
+    }
+    let cfg = AppConfig {
+        server: ServerConfig {
+            api_id
+            api_hash
+            bind_host: LOOPBACK_HOST.clone()
+            port: port_u64.to_u16()
+            data_dir
+            temp_dir
+        }
+        bot_token
+        channel_id
+        state_file
+    }
+    cfg.validate()?
+    cfg
+}
+
+priv fn pick_files_via_zenity() -> Result<Vec<str>, str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "zenity"
+        args: ["--file-selection", "--multiple", "--separator=\n", "--title=Select files to back up to Telegram"]
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+        raw_win_args: .None
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            if output.status is .Code { code } && code == 1 {
+                return .Ok([])
+            }
+            return .Err("File picker exited unexpectedly; select files in the browser instead.")
+        }
+        std.sys.IoError { .. } => {
+            return .Err("zenity file picker unavailable; select files directly in the browser.")
+        }
+    }
+    let paths: Vec<str> = []
+    for line in out.stdout.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            paths.push(trimmed)
+        }
+    }
+    .Ok(move paths)
+}
+
+priv fn enqueue_gui_paths(mut s: GuiState, paths: [str]) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if paths.len() == 0 { return false }
+    let channel = s.channel_field.value.trim()
+    if channel.is_empty() {
+        show_status(mut s, "Set Channel ID in Settings before queueing files.", .Warn)
+        return false
+    }
+    if s.state_file.is_empty() {
+        let dd = s.data_dir_field.value.trim()
+        if dd.is_empty() {
+            show_status(mut s, "Set Data Directory in Settings before queueing files.", .Warn)
+            return false
+        }
+        s.state_file = std.path.join(dd, "backup-jobs.json")
+    }
+    let store = BackupStore.open(s.state_file) catch {
+        err => {
+            show_status(mut s, "Failed to open job store: $err", .Danger)
+            return false
+        }
+    }
+    let queued: u64 = 0
+    let dedup: u64 = 0
+    let already: u64 = 0
+    let failed: u64 = 0
+    let last_err = ""
+    for p in paths {
+        let outcome = store.enqueue_file(channel, p) catch {
+            StateError.Io { message } | StateError.CorruptState { message } => {
+                failed += 1
+                last_err = message
+                continue
+            }
+            StateError.JobNotFound { job_id } => {
+                failed += 1
+                last_err = "job not found: $job_id"
+                continue
+            }
+            BotApiError.FileNotFound { path } => {
+                failed += 1
+                last_err = "file not found: $path"
+                continue
+            }
+            BotApiError.FileTooLarge { path, size, max_size } => {
+                failed += 1
+                last_err = "$path exceeds max size ($size > $max_size)"
+                continue
+            }
+            BotApiError.FileChangedDuringUpload { path } => {
+                failed += 1
+                last_err = "file changed while reading: $path"
+                continue
+            }
+            BotApiError.BadRequest { description } => {
+                failed += 1
+                last_err = description
+                continue
+            }
+            BotApiError.Io { message } => {
+                failed += 1
+                last_err = message
+                continue
+            }
+            BotApiError.Unauthorized { description } | BotApiError.Forbidden { description } | BotApiError.NotFound { description } | BotApiError.RateLimited { description, .. } | BotApiError.ServerError { description, .. } | BotApiError.HttpStatus { description, .. } => {
+                failed += 1
+                last_err = description
+                continue
+            }
+            BotApiError.ConnectionFailed { detail } | BotApiError.Timeout { detail } | BotApiError.InvalidResponse { detail } | BotApiError.ServerExited { detail } => {
+                failed += 1
+                last_err = detail
+                continue
+            }
+            BotApiError.DisallowedEndpoint { message } => {
+                failed += 1
+                last_err = message
+                continue
+            }
+        }
+        match outcome {
+            .Queued { .. } => queued += 1
+            .AlreadyQueued { .. } => already += 1
+            .Deduplicated { .. } => dedup += 1
+        }
+    }
+    load_jobs_into_state(mut s)
+    refresh_browser_entries(mut s)
+    if failed > 0 {
+        show_status(mut s, "Queued $queued, dedup $dedup, already $already, failed $failed ($last_err)", .Warn)
+    } else {
+        show_status(mut s, "Queued $queued file(s) (deduplicated: $dedup, already active: $already).", .Ok)
+    }
+    queued > 0
+}
+
+priv fn run_verify_in_gui(
+    mut s: GuiState,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } {
+    s.busy = false
+    absorb_pending_secrets(mut s)
+    let cfg = build_config_from_gui(s) catch {
+        err => {
+            s.server_status = "Idle"
+            show_status(mut s, format_config_error(err), .Danger)
+            return
+        }
+    }
+    let shutdown_ms = cfg.server.shutdown_timeout_ms
+    let manager = LocalBotApiManager.new(move cfg.server)
+    defer manager.close(shutdown_ms)
+
+    let ep = manager.start() catch {
+        err => {
+            s.server_status = "Error"
+            show_status(mut s, "Local Bot API failed to start: $err", .Danger)
+            return
+        }
+    }
+    let bot = get_me(ep, cfg.bot_token, 15_000) catch {
+        err => {
+            s.server_status = "Idle"
+            show_status(mut s, "getMe failed: $err", .Danger)
+            return
+        }
+    }
+    let channel = verify_channel(ep, cfg.bot_token, bot.id, cfg.channel_id, 15_000) catch {
+        err => {
+            s.server_status = "Idle"
+            show_status(mut s, "Channel check failed: $err", .Danger)
+            return
+        }
+    }
+    let bot_name = bot.username ?? bot.first_name
+    s.verified_bot = .Some("@$bot_name (id=${bot.id})")
+    s.verified_channel = .Some("${channel.id} (${channel.bot_status})")
+    s.server_status = "Verified (stopped)"
+    show_status(mut s, "Verified @$bot_name can post to channel ${channel.id}. Local server stopped cleanly.", .Ok)
+}
+
+priv fn run_backup_in_gui(
+    mut s: GuiState,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } {
+    s.busy = false
+    absorb_pending_secrets(mut s)
+    let cfg = build_config_from_gui(s) catch {
+        err => {
+            s.server_status = "Idle"
+            show_status(mut s, format_config_error(err), .Danger)
+            return
+        }
+    }
+    let store = BackupStore.open(cfg.state_file) catch {
+        err => {
+            s.server_status = "Idle"
+            show_status(mut s, "Job store error: $err", .Danger)
+            return
+        }
+    }
+    if store.due_job_ids(std.sys.Clock.now()).len() == 0 {
+        load_jobs_into_state(mut s)
+        refresh_browser_entries(mut s)
+        s.server_status = "Idle"
+        show_status(mut s, "No pending jobs to upload.", .Neutral)
+        return
+    }
+    let server_cfg = ServerConfig {
+        api_id: cfg.server.api_id
+        api_hash: cfg.server.api_hash.clone()
+        bind_host: cfg.server.bind_host.clone()
+        port: cfg.server.port
+        data_dir: cfg.server.data_dir.clone()
+        temp_dir: cfg.server.temp_dir.clone()
+        server_binary: cfg.server.server_binary.clone()
+        startup_timeout_ms: cfg.server.startup_timeout_ms
+        shutdown_timeout_ms: cfg.server.shutdown_timeout_ms
+        verbosity: cfg.server.verbosity
+    }
+    let manager = LocalBotApiManager.new(move server_cfg)
+    let report = format_batch_error(move manager, mut store, cfg) catch {
+        CliError { message } => {
+            load_jobs_into_state(mut s)
+            refresh_browser_entries(mut s)
+            s.server_status = "Error"
+            show_status(mut s, "Backup failed: $message", .Danger)
+            return
+        }
+    }
+    load_jobs_into_state(mut s)
+    refresh_browser_entries(mut s)
+    s.server_status = "Idle"
+    let tone: ui.kit.BadgeTone = if report.failed > 0 { .Danger } else if report.retry_pending > 0 { .Warn } else { .Ok }
+    show_status(mut s, "Done: completed=${report.completed}, deduplicated=${report.deduplicated}, retry=${report.retry_pending}, failed=${report.failed}.", tone)
+}
+
+priv fn match_place_id_for_dir(s: GuiState, dir: str) -> str {
+    for p in s.places {
+        if !p.is_vault && p.path == dir {
+            return p.id.clone()
+        }
+    }
+    ""
+}
+
+/// Applies one `GuiMsg` to `GuiState`.
+pub fn handle_gui_msg(
+    mut s: GuiState,
+    move msg: GuiMsg,
+    mut cmds: ui.Cmds<GuiMsg>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } {
+    match move msg {
+        .NavigatePlace(place_id) => {
+            let found_dir = ""
+            let found_vault = false
+            let found = false
+            for p in s.places {
+                if p.id == place_id {
+                    found = true
+                    found_vault = p.is_vault
+                    found_dir = p.path.clone()
+                }
+            }
+            if !found { return }
+            s.active_place_id = place_id
+            s.in_vault_view = found_vault
+            if !found_vault {
+                s.current_dir = found_dir
+            }
+            s.selected_paths = []
+            refresh_browser_entries(mut s)
+        }
+        .NavigateDir(dir) => {
+            s.in_vault_view = false
+            s.current_dir = dir.clone()
+            s.active_place_id = match_place_id_for_dir(s, dir)
+            s.selected_paths = []
+            refresh_browser_entries(mut s)
+        }
+        .NavigateUp => {
+            if s.in_vault_view { return }
+            if parent_dir_of(s.current_dir) is .Some(parent) {
+                s.current_dir = parent.clone()
+                s.active_place_id = match_place_id_for_dir(s, parent)
+                s.selected_paths = []
+                refresh_browser_entries(mut s)
+            }
+        }
+        .RefreshDir => {
+            load_jobs_into_state(mut s)
+            refresh_browser_entries(mut s)
+        }
+        .EditSearch(change) => {
+            let _ = s.search_field.apply_change(change)
+            refresh_browser_entries(mut s)
+        }
+        .ClearSearch => {
+            s.search_field.set("")
+            refresh_browser_entries(mut s)
+        }
+        .SetViewMode(idx) => {
+            s.view_mode = if idx == 1 { .Grid } else { .List }
+        }
+        .CycleSort => {
+            s.sort_by = match s.sort_by {
+                .Name => .Size
+                .Size => .Modified
+                .Modified => .Name
+            }
+            refresh_browser_entries(mut s)
+        }
+        .ToggleSortDir => {
+            s.sort_asc = !s.sort_asc
+            refresh_browser_entries(mut s)
+        }
+        .ToggleHidden => {
+            s.show_hidden = !s.show_hidden
+            refresh_browser_entries(mut s)
+        }
+        .ToggleSelect(path) => {
+            if s.in_vault_view { return }
+            if is_selected(s, path) {
+                remove_selected(mut s, path)
+            } else {
+                s.selected_paths.push(path)
+            }
+        }
+        .SelectAllVisible => {
+            if s.in_vault_view { return }
+            if s.entries.len() == 0 { return }
+            let all_selected = for e in s.entries {
+                if !is_selected(s, e.path) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_selected {
+                s.selected_paths = []
+            } else {
+                let next: Vec<str> = []
+                for e in s.entries {
+                    next.push(e.path.clone())
+                }
+                s.selected_paths = move next
+            }
+        }
+        .ClearSelection => {
+            s.selected_paths = []
+        }
+        .BackupSelected => {
+            if s.busy || s.selected_paths.len() == 0 { return }
+            let expanded = expand_selection_to_files(s.selected_paths.view_of(), 500, 8)
+            if expanded.len() == 0 {
+                show_status(mut s, "No regular files found inside the current selection.", .Warn)
+                return
+            }
+            let queued_any = enqueue_gui_paths(mut s, expanded.view_of())
+            s.selected_paths = []
+            s.transfers_open = true
+            if queued_any {
+                s.busy = true
+                s.server_status = "Uploading..."
+                show_status(mut s, "Starting Local Bot API server and uploading ${expanded.len()} file(s)...", .Accent)
+                cmds.after(std.time.Duration { ns: 20_000_000 }, .ExecuteBackup)
+            }
+        }
+        .EditPath(change) => { let _ = s.path_field.apply_change(change) }
+        .AddManualPath => {
+            let trimmed = s.path_field.value.trim()
+            if trimmed.is_empty() {
+                show_status(mut s, "Enter a file path first.", .Warn)
+            } else {
+                let _ = enqueue_gui_paths(mut s, [trimmed])
+                s.path_field.set("")
+            }
+        }
+        .PickFiles => match pick_files_via_zenity() {
+            .Ok(paths) => {
+                if paths.len() == 0 {
+                    show_status(mut s, "File selection cancelled.", .Neutral)
+                } else {
+                    let _ = enqueue_gui_paths(mut s, paths.view_of())
+                    s.transfers_open = true
+                }
+            }
+            .Err(msg_text) => {
+                show_status(mut s, msg_text, .Warn)
+            }
+        }
+        .ToggleTheme => {
+            s.dark_mode = !s.dark_mode
+        }
+        .OpenTransfers => {
+            if s.settings_open {
+                absorb_pending_secrets(mut s)
+                s.settings_open = false
+            }
+            load_jobs_into_state(mut s)
+            s.transfers_open = true
+        }
+        .CloseTransfers => {
+            s.transfers_open = false
+        }
+        .OpenSettings => {
+            s.transfers_open = false
+            s.settings_open = true
+        }
+        .CloseSettings => {
+            absorb_pending_secrets(mut s)
+            s.settings_open = false
+        }
+        .DismissBanner => {
+            s.show_banner = false
+        }
+        .RequestVerify => {
+            if s.busy { return }
+            s.busy = true
+            s.server_status = "Verifying..."
+            show_status(mut s, "Starting Local Bot API server on 127.0.0.1 and verifying bot & channel...", .Accent)
+            cmds.after(std.time.Duration { ns: 20_000_000 }, .ExecuteVerify)
+        }
+        .ExecuteVerify => run_verify_in_gui(mut s)
+        .RequestBackup => {
+            if s.busy { return }
+            s.busy = true
+            s.server_status = "Uploading..."
+            show_status(mut s, "Starting Local Bot API server and uploading queued files...", .Accent)
+            cmds.after(std.time.Duration { ns: 20_000_000 }, .ExecuteBackup)
+        }
+        .ExecuteBackup => run_backup_in_gui(mut s)
+        .RefreshJobs => {
+            load_jobs_into_state(mut s)
+            refresh_browser_entries(mut s)
+            show_status(mut s, "Job queue refreshed.", .Neutral)
+        }
+        .EditChannel(c) => { let _ = s.channel_field.apply_change(c) }
+        .EditDataDir(c) => { let _ = s.data_dir_field.apply_change(c) }
+        .EditTempDir(c) => { let _ = s.temp_dir_field.apply_change(c) }
+        .EditPort(c) => { let _ = s.port_field.apply_change(c) }
+        .EditApiId(c) => { let _ = s.api_id_field.apply_change(c) }
+        .EditApiHash(c) => { let _ = s.api_hash_field.apply_change(c) }
+        .EditBotToken(c) => { let _ = s.bot_token_field.apply_change(c) }
+        .ApplySettings => {
+            absorb_pending_secrets(mut s)
+            let dd = s.data_dir_field.value.trim()
+            if !dd.is_empty() {
+                s.state_file = std.path.join(dd, "backup-jobs.json")
+            }
+            let cfg = build_config_from_gui(s) catch {
+                err => {
+                    show_status(mut s, format_config_error(err), .Danger)
+                    return
+                }
+            }
+            let cfg_path = default_config_path()
+            save_user_config(cfg_path, cfg) catch {
+                err => {
+                    show_status(mut s, format_config_error(err), .Danger)
+                    return
+                }
+            }
+            load_jobs_into_state(mut s)
+            refresh_browser_entries(mut s)
+            show_status(mut s, "Settings saved privately (0600) to $cfg_path (secrets redacted).", .Ok)
+        }
+    }
+}
+
+priv fn status_badge_info(status: JobStatus) -> (str, ui.kit.BadgeTone) {
+    match status {
+        .Queued => ("Queued", .Accent)
+        .Running => ("Running", .Warn)
+        .RetryPending => ("Retry Pending", .Warn)
+        .Completed => ("Completed", .Ok)
+        .Failed => ("Failed", .Danger)
+    }
+}
+
+priv fn sync_badge_display(badge: SyncBadge) -> (str, ui.kit.BadgeTone) {
+    match badge {
+        .Synced { msg_id } => if msg_id > 0 { ("Synced #$msg_id", .Ok) } else { ("Synced", .Ok) }
+        .Changed => ("Changed", .Warn)
+        .Queued => ("Queued", .Accent)
+        .RetryPending => ("Retry", .Warn)
+        .Failed => ("Failed", .Danger)
+        .FolderSynced { count } => ("$count synced", .Ok)
+        .Local => ("Local", .Neutral)
+    }
+}
+
+priv fn category_visual(cat: FileCategory, dark: bool) -> (str, ui.Color, ui.Color) {
+    match cat {
+        .Dir => ("DIR", ui.Color.from_rgb(0x3b82f6u32, if dark { 0.22 } else { 0.14 }), ui.Color.from_rgb(if dark { 0x93c5fdu32 } else { 0x1d4ed8u32 }, 1.0))
+        .Image => ("IMG", ui.Color.from_rgb(0x10b981u32, if dark { 0.22 } else { 0.14 }), ui.Color.from_rgb(if dark { 0x6ee7b7u32 } else { 0x047857u32 }, 1.0))
+        .Video => ("VID", ui.Color.from_rgb(0x8b5cf6u32, if dark { 0.22 } else { 0.14 }), ui.Color.from_rgb(if dark { 0xc4b5fdu32 } else { 0x6d28d9u32 }, 1.0))
+        .Audio => ("AUD", ui.Color.from_rgb(0xec4899u32, if dark { 0.22 } else { 0.14 }), ui.Color.from_rgb(if dark { 0xf9a8d4u32 } else { 0xbe185du32 }, 1.0))
+        .Pdf => ("PDF", ui.Color.from_rgb(0xef4444u32, if dark { 0.22 } else { 0.14 }), ui.Color.from_rgb(if dark { 0xfca5a5u32 } else { 0xb91c1cu32 }, 1.0))
+        .Archive => ("ZIP", ui.Color.from_rgb(0xf59e0bu32, if dark { 0.22 } else { 0.14 }), ui.Color.from_rgb(if dark { 0xfcd34du32 } else { 0xb45309u32 }, 1.0))
+        .Code => ("DEV", ui.Color.from_rgb(0x06b6d4u32, if dark { 0.22 } else { 0.14 }), ui.Color.from_rgb(if dark { 0x67e8f9u32 } else { 0x0e7490u32 }, 1.0))
+        .Document => ("DOC", ui.Color.from_rgb(0x6366f1u32, if dark { 0.22 } else { 0.14 }), ui.Color.from_rgb(if dark { 0xa5b4fcu32 } else { 0x4338cau32 }, 1.0))
+        .Other => ("FILE", ui.Color.from_rgb(0x64748bu32, if dark { 0.22 } else { 0.14 }), ui.Color.from_rgb(if dark { 0xcbd5e1u32 } else { 0x334155u32 }, 1.0))
+    }
+}
+
+priv fn draw_category_chip(mut v: ui.View<GuiMsg>, key: str, cat: FileCategory, size_pt: f32, font_pt: f32, dark: bool) {
+    let (label, bg, fg) = category_visual(cat, dark)
+    let box_st = v.style(ui.Style {
+        bg: .Some(bg)
+        radius: if size_pt >= 40.0 { 10.0 } else { 7.0 }
+        border_w: 1.0
+        border: .Some(fg.with_alpha(0.24))
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.aligned(font_pt, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(fg)
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: size_pt }, h: .Fixed { pt: size_pt }, align: .Center, justify: .Center, style: box_st }) { mut v =>
+        v.text("lbl", label, txt_st)
+        v.decorative()
+    }
+}
+
+priv fn draw_brand_emblem(mut v: ui.View<GuiMsg>, dark: bool) {
+    let t = app_theme(dark)
+    let plate_st = v.style(ui.Style {
+        bg: .Some(t.accent)
+        radius: 8.0
+    })
+    let white = ui.Color.from_rgb(0xffffffu32, 1.0)
+    v.row("emblem", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: plate_st }) { mut v =>
+        v.canvas("plane", ui.Size { w: 20.0, h: 20.0 }) { mut c, _ =>
+            let st = ui.canvas.StrokeStyle { width: 1.8, ink: white, caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(4.0, 12.5), ui.canvas.Pt.new(10.0, 5.5), st)
+            c.line(ui.canvas.Pt.new(10.0, 5.5), ui.canvas.Pt.new(16.0, 12.5), st)
+            c.line(ui.canvas.Pt.new(10.0, 6.0), ui.canvas.Pt.new(10.0, 15.5), st)
+            c.line(ui.canvas.Pt.new(5.5, 16.0), ui.canvas.Pt.new(14.5, 16.0), st)
+        }
+        v.decorative()
+    }
+}
+
+priv fn draw_header(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = app_theme(s.dark_mode)
+    let bar_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        pad: ui.Insets.xy(18.0, 10.0)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(16.5, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let due_count = s.summary.queued + s.summary.retry_pending
+    let transfers_label = if due_count > 0 { "Transfers ($due_count)" } else { "Transfers" }
+
+    v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 12.0, style: bar_st }) { mut v =>
+        draw_brand_emblem(mut v, s.dark_mode)
+        v.col("brand", ui.Box { gap: 1.0 }) { mut v =>
+            v.text("title", "TGCloud", title_st)
+            v.text("sub", "Local Bot API · 127.0.0.1", sub_st)
+        }
+        if !s.binary_ok {
+            ui.kit.badge(mut v, "bin_badge", "Binary Missing", .Danger, if s.dark_mode { .Dark } else { .Light })
+        } else if s.verified_bot is .Some(_) {
+            ui.kit.badge(mut v, "bin_badge", "Verified", .Ok, if s.dark_mode { .Dark } else { .Light })
+        } else {
+            ui.kit.badge(mut v, "bin_badge", "Bot API Ready", .Accent, if s.dark_mode { .Dark } else { .Light })
+        }
+        v.space()
+        ui.kit.button(mut v, "verify_btn", if s.busy { "Working..." } else { "Verify" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestVerify)
+        ui.kit.button(mut v, "transfers_btn", transfers_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .OpenTransfers)
+        ui.kit.button(mut v, "settings_btn", "Settings", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .OpenSettings)
+        ui.kit.button(mut v, "theme_btn", if s.dark_mode { "Light" } else { "Dark" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ToggleTheme)
+    }
+}
+
+priv fn place_tag(place_id: str) -> str {
+    match place_id {
+        "home" => "H"
+        "desktop" => "D"
+        "documents" => "DOC"
+        "downloads" => "DL"
+        "pictures" => "PIC"
+        "videos" => "VID"
+        "vault" => "TG"
+        _ => "F"
+    }
+}
+
+priv fn draw_place_row(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, place: QuickPlace) {
+    let t = app_theme(s.dark_mode)
+    let active = s.active_place_id == place.id && (s.in_vault_view == place.is_vault)
+    let row_st = v.style(ui.Style {
+        bg: .Some(if active { t.accent.with_alpha(if s.dark_mode { 0.18 } else { 0.12 }) } else { ui.Color.clear() })
+        hover_bg: .Some(t.subtle.with_alpha(0.14))
+        radius: 7.0
+        pad: ui.Insets.xy(8.0, 6.0)
+        border_w: if active { 1.0 } else { 0.0 }
+        border: if active { .Some(t.accent.with_alpha(0.32)) } else { .None }
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(if active { t.accent } else { t.subtle.with_alpha(0.20) })
+        radius: 5.0
+    })
+    let pill_txt = v.style(ui.Style {
+        font: ui.Font.aligned(8.5, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(if active { ui.Color.from_rgb(0xffffffu32, 1.0) } else { t.muted })
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        color: .Some(if active { t.text } else { t.muted })
+    })
+    let target_id = place.id.clone()
+    v.row_ix(idx, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, style: row_st }) { mut v =>
+        v.on_click(.NavigatePlace(target_id))
+        v.row("pill", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: pill_st }) { mut v =>
+            v.text("ptxt", place_tag(place.id), pill_txt)
+        }
+        v.text("lbl", place.label, lbl_st)
+        v.space()
+        if place.is_vault && s.summary.completed > 0 {
+            ui.kit.badge(mut v, "cnt", "${s.summary.completed}", .Ok, if s.dark_mode { .Dark } else { .Light })
+        }
+    }
+}
+
+priv fn draw_sidebar(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = app_theme(s.dark_mode)
+    let side_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        pad: ui.Insets.xy(12.0, 14.0)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.subtle.with_alpha(0.24))
+        radius: 10.0
+        pad: ui.Insets.all(12.0)
+    })
+    let big_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let total_jobs = s.summary.queued + s.summary.running + s.summary.retry_pending + s.summary.completed + s.summary.failed
+    let due_count = s.summary.queued + s.summary.retry_pending
+    let ratio: f32 = if total_jobs == 0 { 0.0 } else { s.summary.completed.to_f32() / total_jobs.to_f32() }
+    let backed_up = total_completed_bytes(s.jobs.view_of())
+
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 224.0 }, h: .Fill, gap: 12.0, style: side_st }) { mut v =>
+        v.col("places_sec", ui.Box { gap: 3.0 }) { mut v =>
+            ui.kit.section_heading(mut v, "h_places", "PLACES", if s.dark_mode { .Dark } else { .Light })
+            for i in 0..s.places.len() {
+                if !s.places[i].is_vault {
+                    draw_place_row(s, mut v, i, s.places[i])
+                }
+            }
+        }
+        ui.kit.divider_h(mut v, "side_div", if s.dark_mode { .Dark } else { .Light })
+        v.col("vault_sec", ui.Box { gap: 3.0 }) { mut v =>
+            ui.kit.section_heading(mut v, "h_tg", "TELEGRAM", if s.dark_mode { .Dark } else { .Light })
+            for i in 0..s.places.len() {
+                if s.places[i].is_vault {
+                    draw_place_row(s, mut v, i, s.places[i])
+                }
+            }
+        }
+        v.space()
+        v.col("storage_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+            v.row("top", ui.Box { align: .Center }) { mut v =>
+                v.text("k", "Backed Up", muted_st)
+                v.space()
+                v.text("v", format_bytes(backed_up), big_st)
+            }
+            let anim = v.spring("sync_prog", ratio, motion.REFLOW)
+            ui.kit.progress_bar(mut v, "bar", anim, 0.0, if s.dark_mode { .Dark } else { .Light })
+            v.text("counts", "${s.summary.completed} synced · $due_count pending · ${s.summary.failed} failed", muted_st)
+            ui.kit.divider_h(mut v, "sd", if s.dark_mode { .Dark } else { .Light })
+            v.row("srv", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                if s.busy {
+                    ui.kit.spinner(mut v, "spin", 12.0, t.accent)
+                } else {
+                    let dot_color = if s.binary_ok {
+                        ui.Color.from_rgb(0x22c55eu32, 1.0)
+                    } else {
+                        ui.Color.from_rgb(0xef4444u32, 1.0)
+                    }
+                    let dot_st = v.style(ui.Style { bg: .Some(dot_color), corners: .Capsule })
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+                }
+                v.text("srv_txt", "127.0.0.1 · ${s.server_status}", muted_st)
+            }
+        }
+    }
+}
+
+priv fn draw_status_strip(s: GuiState, mut v: ui.View<GuiMsg>) {
+    if !s.show_banner { return }
+    let t = app_theme(s.dark_mode)
+    let st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.subtle.with_alpha(0.24))
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let txt_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.text) })
+    let label = match s.status_tone {
+        .Ok => "OK"
+        .Warn => "INFO"
+        .Danger => "ERROR"
+        .Accent => "READY"
+        _ => "STATUS"
+    }
+    v.row("banner", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: st }) { mut v =>
+        ui.kit.badge(mut v, "tone", label, s.status_tone, if s.dark_mode { .Dark } else { .Light })
+        v.text("msg", s.status_banner, txt_st)
+        v.space()
+        ui.kit.button(mut v, "dismiss", "×", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .DismissBanner)
+    }
+}
+
+priv fn draw_breadcrumb_row(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = app_theme(s.dark_mode)
+    let sep_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let can_up = !s.in_vault_view && parent_dir_of(s.current_dir) is .Some(_)
+
+    v.row("crumbs_row", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        ui.kit.button(mut v, "up_btn", "↑", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !can_up }, if s.dark_mode { .Dark } else { .Light }, .NavigateUp)
+        if s.in_vault_view {
+            let vault_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+            v.text("vault_title", "Telegram Vault", vault_st)
+            ui.kit.badge(mut v, "vault_b", "${s.entries.len()} files", .Ok, if s.dark_mode { .Dark } else { .Light })
+        } else {
+            let crumbs = build_breadcrumbs(s.current_dir, s.home_dir)
+            for i in 0..crumbs.len() {
+                if i > 0 {
+                    v.text_box("sep_$i", "›", .Hug, .Hug, sep_st)
+                }
+                let seg = crumbs[i]
+                let is_last = i + 1 == crumbs.len()
+                let kind: ui.kit.ButtonKind = if is_last { .Secondary } else { .Ghost }
+                ui.kit.button(mut v, "crumb_$i", seg.label, ui.kit.ButtonStyle { kind, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .NavigateDir(seg.path.clone()))
+            }
+        }
+        v.space()
+        ui.kit.button(mut v, "add_ext", "Add Files...", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .PickFiles)
+        ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .RefreshDir)
+    }
+}
+
+priv fn sort_label(field: SortField) -> str {
+    match field {
+        .Name => "Name"
+        .Size => "Size"
+        .Modified => "Modified"
+    }
+}
+
+priv fn draw_toolbar(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let view_idx: u64 = if s.view_mode is .Grid { 1 } else { 0 }
+    let hidden_kind: ui.kit.ButtonKind = if s.show_hidden { .Primary } else { .Secondary }
+
+    v.row("toolbar", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        v.col("search_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            ui.kit.field(mut v, "search_f", "Filter files in this view...", s.search_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditSearch(move c) }
+        }
+        if !s.search_field.value.is_empty() {
+            ui.kit.button(mut v, "clr_q", "×", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ClearSearch)
+        }
+        if !s.in_vault_view {
+            ui.kit.button(mut v, "sel_all", "Select All", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .SelectAllVisible)
+        }
+        ui.kit.button(mut v, "sort_f", "Sort: ${sort_label(s.sort_by)}", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .CycleSort)
+        ui.kit.button(mut v, "sort_d", if s.sort_asc { "↑" } else { "↓" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ToggleSortDir)
+        if !s.in_vault_view {
+            ui.kit.button(mut v, "hidden_b", if s.show_hidden { "Hidden: On" } else { "Hidden" }, ui.kit.ButtonStyle { kind: hidden_kind, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ToggleHidden)
+        }
+        ui.kit.segments(mut v, "view_seg", ["List", "Grid"], view_idx, 108.0, if s.dark_mode { .Dark } else { .Light }) { i => .SetViewMode(i) }
+    }
+}
+
+priv fn list_tracks() -> [ui.GridTrack; 5] {
+    [
+        .Fixed { pt: 34.0 },
+        .Fr { n: 1.0 },
+        .Fixed { pt: 90.0 },
+        .Fixed { pt: 102.0 },
+        .Fixed { pt: 132.0 },
+    ]
+}
+
+priv fn draw_list_row(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, entry: BrowserEntry) {
+    let t = app_theme(s.dark_mode)
+    let selected = is_selected(s, entry.path)
+    let row_st = v.style(ui.Style {
+        bg: .Some(if selected { t.accent.with_alpha(if s.dark_mode { 0.14 } else { 0.10 }) } else { ui.Color.clear() })
+        hover_bg: .Some(t.subtle.with_alpha(0.10))
+        radius: 6.0
+        pad: ui.Insets.xy(6.0, 4.0)
+    })
+    let name_st = v.style(ui.Style { font: ui.Font.sized(13.0, if entry.is_dir { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }), color: .Some(t.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let (badge_lbl, badge_tone) = sync_badge_display(entry.sync_badge)
+    let size_text = if entry.is_dir { "—" } else { format_bytes(entry.size) }
+    let mod_text = format_relative_time(entry.modified_ns, s.now_wall_ns)
+    let row_click_msg: GuiMsg = if entry.is_dir {
+        .NavigateDir(entry.path.clone())
+    } else {
+        .ToggleSelect(entry.path.clone())
+    }
+
+    v.col_ix(idx, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        if idx > 0 {
+            ui.kit.divider_h(mut v, "d", if s.dark_mode { .Dark } else { .Light })
+        }
+        v.grid("g", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 6.0, style: row_st }, list_tracks()) { mut v =>
+            if s.in_vault_view {
+                ui.kit.badge(mut v, "ok", "✓", .Ok, if s.dark_mode { .Dark } else { .Light })
+            } else {
+                let cstate: ui.kit.CheckState = if selected { .Checked } else { .Unchecked }
+                ui.kit.checkbox(mut v, "cb", "", cstate, .ToggleSelect(entry.path.clone()), if s.dark_mode { .Dark } else { .Light })
+            }
+            v.row("name_cell", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                v.on_click(move row_click_msg)
+                draw_category_chip(mut v, "ic", entry.category, 26.0, 8.5, s.dark_mode)
+                v.text("nm", entry.name, name_st)
+            }
+            v.text("sz", size_text, meta_st)
+            v.text("md", mod_text, meta_st)
+            v.row("st_cell", ui.Box { w: .Fill, align: .Center, justify: .End }) { mut v =>
+                ui.kit.badge(mut v, "sb", badge_lbl, badge_tone, if s.dark_mode { .Dark } else { .Light })
+            }
+        }
+    }
+}
+
+priv fn draw_grid_card(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, entry: BrowserEntry) {
+    let t = app_theme(s.dark_mode)
+    let selected = is_selected(s, entry.path)
+    let card_st = v.style(ui.Style {
+        bg: .Some(if selected { t.accent.with_alpha(if s.dark_mode { 0.16 } else { 0.10 }) } else { t.surface })
+        hover_bg: .Some(t.subtle.with_alpha(0.10))
+        border_w: if selected { 1.5 } else { 1.0 }
+        border: .Some(if selected { t.accent } else { t.subtle.with_alpha(0.24) })
+        radius: 10.0
+        pad: ui.Insets.all(12.0)
+    })
+    let name_st = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center), color: .Some(t.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center), color: .Some(t.muted) })
+    let (badge_lbl, badge_tone) = sync_badge_display(entry.sync_badge)
+    let sub_text = if entry.is_dir {
+        "Folder"
+    } else {
+        "${format_bytes(entry.size)} · ${format_relative_time(entry.modified_ns, s.now_wall_ns)}"
+    }
+    let body_msg: GuiMsg = if entry.is_dir {
+        .NavigateDir(entry.path.clone())
+    } else {
+        .ToggleSelect(entry.path.clone())
+    }
+
+    v.col_ix(idx, ui.Box { w: .Fill, h: .Fixed { pt: 152.0 }, gap: 8.0, style: card_st }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, align: .Center }) { mut v =>
+            if !s.in_vault_view {
+                let cstate: ui.kit.CheckState = if selected { .Checked } else { .Unchecked }
+                ui.kit.checkbox(mut v, "cb", "", cstate, .ToggleSelect(entry.path.clone()), if s.dark_mode { .Dark } else { .Light })
+            }
+            v.space()
+            ui.kit.badge(mut v, "sb", badge_lbl, badge_tone, if s.dark_mode { .Dark } else { .Light })
+        }
+        v.col("body", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+            v.on_click(move body_msg)
+            draw_category_chip(mut v, "ic", entry.category, 46.0, 11.0, s.dark_mode)
+            v.text("nm", entry.name, name_st)
+            v.text("mt", sub_text, meta_st)
+        }
+    }
+}
+
+priv fn draw_browser_viewport(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = app_theme(s.dark_mode)
+    let wrap_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.subtle.with_alpha(0.24))
+        radius: 10.0
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let head_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) })
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+
+    if s.browser_error is .Some(err) {
+        v.col("err_box", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0, style: wrap_st }) { mut v =>
+            ui.kit.badge(mut v, "eb", "ACCESS ERROR", .Danger, if s.dark_mode { .Dark } else { .Light })
+            v.text("em", err, muted_st)
+            ui.kit.button(mut v, "retry", "Retry", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .RefreshDir)
+        }
+        return
+    }
+
+    if s.entries.len() == 0 {
+        let empty_msg = if !s.search_field.value.is_empty() {
+            "No files match '${s.search_field.value}'."
+        } else if s.in_vault_view {
+            "No completed Telegram backups yet. Select files in Places and click Back Up to Telegram."
+        } else {
+            "This folder is empty."
+        }
+        v.col("empty_box", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0, style: wrap_st }) { mut v =>
+            v.text("em", empty_msg, muted_st)
+            if !s.search_field.value.is_empty() {
+                ui.kit.button(mut v, "clr", "Clear filter", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ClearSearch)
+            }
+        }
+        return
+    }
+
+    if s.view_mode is .List {
+        v.col("list_box", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: wrap_st }) { mut v =>
+            v.grid("cols_head", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(6.0, 0.0) }, list_tracks()) { mut v =>
+                v.text("c0", "", head_st)
+                v.text("c1", "NAME", head_st)
+                v.text("c2", "SIZE", head_st)
+                v.text("c3", "MODIFIED", head_st)
+                v.text("c4", "TELEGRAM SYNC", head_st)
+            }
+            ui.kit.divider_h(mut v, "hd", if s.dark_mode { .Dark } else { .Light })
+            v.scroll("file_list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                for i in 0..s.entries.len() {
+                    draw_list_row(s, mut v, i, s.entries[i])
+                }
+            }
+        }
+    } else {
+        let grid_cols: [ui.GridTrack; 4] = [
+            .Fr { n: 1.0 },
+            .Fr { n: 1.0 },
+            .Fr { n: 1.0 },
+            .Fr { n: 1.0 },
+        ]
+        v.scroll("file_grid", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.grid("cards", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets.all(2.0) }, grid_cols) { mut v =>
+                for i in 0..s.entries.len() {
+                    draw_grid_card(s, mut v, i, s.entries[i])
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_selection_bar(s: GuiState, mut v: ui.View<GuiMsg>) {
+    if s.in_vault_view || s.selected_paths.len() == 0 { return }
+    let t = app_theme(s.dark_mode)
+    let bar_st = v.style(ui.Style {
+        bg: .Some(t.accent.with_alpha(if s.dark_mode { 0.20 } else { 0.12 }))
+        border_w: 1.0
+        border: .Some(t.accent.with_alpha(0.45))
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 9.0)
+    })
+    let txt_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let total_bytes: u64 = 0
+    let folder_count: u64 = 0
+    for e in s.entries {
+        if is_selected(s, e.path) {
+            if e.is_dir {
+                folder_count += 1
+            } else {
+                total_bytes += e.size
+            }
+        }
+    }
+    let detail = if folder_count > 0 {
+        "$folder_count folder(s) · ${format_bytes(total_bytes)} in visible files"
+    } else {
+        format_bytes(total_bytes)
+    }
+    v.row("sel_bar", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, gap: 10.0, style: bar_st }) { mut v =>
+        ui.kit.badge(mut v, "cnt", "${s.selected_paths.len()} selected", .Accent, if s.dark_mode { .Dark } else { .Light })
+        v.text("dt", detail, txt_st)
+        v.text("hint", "Uploads via local 127.0.0.1 Bot API", sub_st)
+        v.space()
+        ui.kit.button(mut v, "clr", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ClearSelection)
+        ui.kit.button(mut v, "go", if s.busy { "Working..." } else { "Back Up to Telegram" }, ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .BackupSelected)
+    }
+}
+
+priv fn draw_job_row(mut v: ui.View<GuiMsg>, idx: u64, job: BackupJob, dark: bool) {
+    let t = app_theme(dark)
+    let name_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let err_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(ui.Color.from_rgb(0xf87171u32, 1.0)) })
+    let (badge_label, badge_tone) = status_badge_info(job.status)
+    let msg_part = if job.telegram_message_id is .Some(mid) { "msg=#$mid" } else { "msg=—" }
+    v.col_ix(idx, ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.xy(2.0, 8.0) }) { mut v =>
+        if idx > 0 {
+            ui.kit.divider_h(mut v, "div", if dark { .Dark } else { .Light })
+        }
+        v.row("main", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text("name", job.file_name, name_st)
+                v.text("meta", "${format_bytes(job.file_size)} · $msg_part · tries=${job.attempt_count}", meta_st)
+            }
+            ui.kit.badge(mut v, "status", badge_label, badge_tone, if dark { .Dark } else { .Light })
+        }
+        if job.last_error is .Some(err_text) {
+            v.text("err", err_text, err_st)
+        }
+    }
+}
+
+priv fn draw_transfers_drawer(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = app_theme(s.dark_mode)
+    let muted = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let due_count = s.summary.queued + s.summary.retry_pending
+    let spec = ui.kit.DrawerSpec { edge: .Right, size: 460.0, dismiss_on_scrim: true, dismiss_on_escape: true }
+
+    ui.kit.drawer(mut v, "transfers_drawer", s.transfers_open, "Transfers & Queue", if s.dark_mode { .Dark } else { .Light }, spec, .CloseTransfers) { mut v =>
+        v.row("badges", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            ui.kit.badge(mut v, "bq", "Queued ${s.summary.queued}", .Accent, if s.dark_mode { .Dark } else { .Light })
+            ui.kit.badge(mut v, "br", "Retry ${s.summary.retry_pending}", .Warn, if s.dark_mode { .Dark } else { .Light })
+            ui.kit.badge(mut v, "bc", "Synced ${s.summary.completed}", .Ok, if s.dark_mode { .Dark } else { .Light })
+            ui.kit.badge(mut v, "bf", "Failed ${s.summary.failed}", .Danger, if s.dark_mode { .Dark } else { .Light })
+        }
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "up", if s.busy { "Working..." } else { "Upload Pending ($due_count)" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: s.busy || due_count == 0 }, if s.dark_mode { .Dark } else { .Light }, .RequestBackup)
+            ui.kit.button(mut v, "ref", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .RefreshJobs)
+            v.space()
+            ui.kit.button(mut v, "close", "Close", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .CloseTransfers)
+        }
+        v.row("manual", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            v.col("inp", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                ui.kit.field(mut v, "path_f", "Add file path manually...", s.path_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditPath(move c) }
+            }
+            ui.kit.button(mut v, "add_p", "Queue", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .AddManualPath)
+        }
+        ui.kit.divider_h(mut v, "td", if s.dark_mode { .Dark } else { .Light })
+        if s.jobs.len() == 0 {
+            v.text("empty", "No backup jobs recorded yet.", muted)
+        } else {
+            v.scroll("jobs_list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                for i in 0..s.jobs.len() {
+                    draw_job_row(mut v, i, s.jobs[s.jobs.len() - 1 - i], s.dark_mode)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_settings_row(mut v: ui.View<GuiMsg>, key: str, label: str, dark: bool, content: |mut ui.View<GuiMsg>| -> ()) {
+    let t = app_theme(dark)
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(t.muted) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.text("lbl", label, lbl_st)
+        content(mut v)
+    }
+}
+
+priv fn draw_settings_drawer(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = app_theme(s.dark_mode)
+    let muted = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let has_hash = !s.api_hash_secret.expose().is_empty()
+    let has_tok = !s.bot_token_secret.expose().is_empty()
+    let spec = ui.kit.DrawerSpec { edge: .Right, size: 480.0, dismiss_on_scrim: true, dismiss_on_escape: true }
+
+    ui.kit.drawer(mut v, "settings_drawer", s.settings_open, "Settings · Local Bot API", if s.dark_mode { .Dark } else { .Light }, spec, .CloseSettings) { mut v =>
+        v.text("policy", "Loopback only (127.0.0.1). api.telegram.org is blocked. Existing secrets remain redacted.", muted)
+        v.row("secret_badges", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.badge(mut v, "h_stat", if has_hash { "API Hash: Set (redacted)" } else { "API Hash: Missing" }, if has_hash { .Ok } else { .Warn }, if s.dark_mode { .Dark } else { .Light })
+            ui.kit.badge(mut v, "t_stat", if has_tok { "Bot Token: Set (redacted)" } else { "Bot Token: Missing" }, if has_tok { .Ok } else { .Warn }, if s.dark_mode { .Dark } else { .Light })
+        }
+        v.text("bin_info", "Binary: ${s.binary_status}", muted)
+        ui.kit.divider_h(mut v, "sd", if s.dark_mode { .Dark } else { .Light })
+        v.scroll("settings_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("form", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                draw_settings_row(mut v, "ch", "Private Channel ID (e.g. -100...)", s.dark_mode) { mut v =>
+                    ui.kit.field(mut v, "ch_f", "Channel ID", s.channel_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditChannel(move c) }
+                }
+                v.row("api_row", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                    v.col("aid_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        draw_settings_row(mut v, "aid", "Telegram API ID", s.dark_mode) { mut v =>
+                            ui.kit.field(mut v, "aid_f", "API ID", s.api_id_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditApiId(move c) }
+                        }
+                    }
+                    v.col("port_col", ui.Box { w: .Fixed { pt: 140.0 }, h: .Hug }) { mut v =>
+                        draw_settings_row(mut v, "port", "Port (0 = auto)", s.dark_mode) { mut v =>
+                            ui.kit.field(mut v, "port_f", "Port", s.port_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditPort(move c) }
+                        }
+                    }
+                }
+                draw_settings_row(mut v, "hash_ov", "Override API Hash (write-only; blank keeps current)", s.dark_mode) { mut v =>
+                    ui.kit.field(mut v, "hash_f", "API Hash override", s.api_hash_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditApiHash(move c) }
+                }
+                draw_settings_row(mut v, "tok_ov", "Override Bot Token (write-only; blank keeps current)", s.dark_mode) { mut v =>
+                    ui.kit.field(mut v, "tok_f", "Bot Token override", s.bot_token_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditBotToken(move c) }
+                }
+                draw_settings_row(mut v, "dd", "Persistent Data Directory (never wiped on shutdown)", s.dark_mode) { mut v =>
+                    ui.kit.field(mut v, "dd_f", "Data Dir", s.data_dir_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditDataDir(move c) }
+                }
+                draw_settings_row(mut v, "td", "Temporary Directory (cleaned on shutdown)", s.dark_mode) { mut v =>
+                    ui.kit.field(mut v, "td_f", "Temp Dir", s.temp_dir_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditTempDir(move c) }
+                }
+                if s.verified_bot is .Some(b) {
+                    let ch = s.verified_channel ?? "—"
+                    v.text("ver", "Verified Bot: $b · Channel: $ch", muted)
+                }
+                v.text("note", "Saved privately (0600) to ~/.config/tgcloud/config.toml.", muted)
+            }
+        }
+        v.row("save_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "apply", "Save Settings", ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .ApplySettings)
+            ui.kit.button(mut v, "verify", "Verify", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestVerify)
+            v.space()
+            ui.kit.button(mut v, "close", "Done", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, if s.dark_mode { .Dark } else { .Light }, .CloseSettings)
+        }
+    }
+}
+
+/// Renders the TGCloud A1 · Cloud Drive native desktop interface.
+pub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = app_theme(s.dark_mode)
+    let root_st = v.style(ui.Style { bg: .Some(t.bg) })
+    let foot_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+
+    v.stack("app_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.col("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_header(s, mut v)
+            ui.kit.divider_h(mut v, "hdr_div", if s.dark_mode { .Dark } else { .Light })
+            v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_sidebar(s, mut v)
+                ui.kit.divider_v(mut v, "side_vdiv", if s.dark_mode { .Dark } else { .Light })
+                v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                    draw_status_strip(s, mut v)
+                    draw_breadcrumb_row(s, mut v)
+                    draw_toolbar(s, mut v)
+                    draw_browser_viewport(s, mut v)
+                    draw_selection_bar(s, mut v)
+                    v.row("footer", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.text("cnt", "${s.entries.len()} items", foot_st)
+                        v.space()
+                        v.text("spec", "Bot API 10.5 · Loopback 127.0.0.1 · Local file:// upload", foot_st)
+                    }
+                }
+            }
+        }
+        draw_transfers_drawer(s, mut v)
+        draw_settings_drawer(s, mut v)
+    }
+}
+
+/// Launches the native TGCloud A1 Cloud Drive Linux desktop window.
+pub fn run_desktop_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } {
+    let initial = init_gui_state()
+    ui.app.run(
+        "TGCloud",
+        1160.0,
+        740.0,
+        move initial,
+        draw_gui,
+        { mut s, move msg, mut cmds => handle_gui_msg(mut s, move msg, mut cmds) },
+    )
+}

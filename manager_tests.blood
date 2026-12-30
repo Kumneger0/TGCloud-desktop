@@ -1,0 +1,276 @@
+namespace tgcloud
+
+test "resolve_server_binary and verify_server_binary find bundled Bot API 10.5" {
+    provide { std.sys.Host } {
+        let bin = resolve_server_binary(.None)?
+        assert bin.contains("telegram-bot-api")
+        let ver = verify_server_binary(bin)?
+        assert ver.contains("Bot API")
+    }
+}
+
+priv fn close_socket_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close(move fd) ?? ()
+}
+
+test "allocate_loopback_port picks free port and detects busy port" {
+    provide { std.sys.Host } {
+        let free_port = allocate_loopback_port(0)?
+        assert free_port > 0
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 },
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1, v6_only: .None },
+        )?
+        defer close_socket_quiet(move listener)
+        let busy_port = std.sys.Net.local_port(listener)?
+        let err_res = try allocate_loopback_port(busy_port)
+        assert err_res.is_err()
+        if err_res is .Err(err) {
+            assert err is .PortInUse { .. }
+        }
+    }
+}
+
+test "lockfile rejects live PID and recovers stale dead PID" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-lock-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let data_dir = td.join("data")?
+        std.sys.Fs.make_dir_all(data_dir)?
+
+        // Simulate active owner using our own live PID.
+        let lock_path = std.path.join(data_dir, "tgcloud-bot-api.lock")
+        let my_pid = std.sys.Process.pid()
+        std.sys.Fs.write(lock_path, std.bytes.of_str("$my_pid\n"))?
+        let blocked = try acquire_data_lock(data_dir)
+        assert blocked.is_err()
+        if blocked is .Err(err) {
+            assert err is .AlreadyLocked { .. }
+        }
+
+        // Replace with an implausibly high unused PID to verify stale lock recovery.
+        std.sys.Fs.write(lock_path, std.bytes.of_str("4194000\n"))?
+        let acquired = acquire_data_lock(data_dir)?
+        assert acquired == lock_path
+        release_data_lock(acquired)
+        assert !std.sys.Fs.exists(lock_path)?
+    }
+}
+
+test "LocalBotApiManager real lifecycle: start, ready, restart, graceful stop, persist data" {
+    provide {
+        std.sys.Host
+        std.Log.Null
+        http.DnsLookup
+        http.ClientFetch(local_http_fetch_config())
+    } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-mgr-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let data_dir = td.join("data")?
+        let temp_dir = td.join("temp")?
+        std.sys.Fs.make_dir_all(data_dir)?
+        std.sys.Fs.make_dir_all(temp_dir)?
+        // Place a sentinel file inside temp_dir to verify shutdown cleans temp_dir only.
+        let scratch = std.path.join(temp_dir, "stale-upload.tmp")
+        std.sys.Fs.write(scratch, std.bytes.of_str("scratch"))?
+        // Place a persistent marker inside data_dir to verify shutdown preserves data_dir.
+        let persistent = std.path.join(data_dir, "persistent.marker")
+        std.sys.Fs.write(persistent, std.bytes.of_str("keep-me"))?
+
+        let cfg = ServerConfig {
+            api_id: 12345
+            api_hash: std.Redacted.new("0123456789abcdef0123456789abcdef")
+            bind_host: "127.0.0.1"
+            port: 0
+            data_dir: data_dir.clone()
+            temp_dir: temp_dir.clone()
+            startup_timeout_ms: 10_000
+            shutdown_timeout_ms: 5_000
+            verbosity: 1
+        }
+        let mgr = LocalBotApiManager.new(move cfg)
+        defer mgr.close(5_000)
+
+        let ep1 = mgr.start() catch {
+            err => {
+                std.r#test.fail_msg("ep1 start failed: $err")
+                return
+            }
+        }
+        assert ep1.host() == "127.0.0.1"
+        assert ep1.port() > 0
+        assert mgr.is_running()
+        assert check_local_server_ready(ep1, 1_000)
+        // Starting again while healthy must reuse the existing instance (no duplicate process).
+        let ep1_again = mgr.start() catch {
+            err => {
+                std.r#test.fail_msg("ep1_again start failed: $err")
+                return
+            }
+        }
+        assert ep1_again == ep1
+        // Temp dir was cleaned during startup.
+        assert !std.sys.Fs.exists(scratch)?
+
+        // Simulate a stale temp artifact created while running, then stop gracefully.
+        std.sys.Fs.write(scratch, std.bytes.of_str("mid-run"))?
+        let stopped = mgr.stop(5_000)
+        assert !stopped.forced_kill
+        assert !mgr.is_running()
+        assert !std.sys.Fs.exists(scratch)?
+        assert std.sys.Fs.exists(persistent)?
+        // Telegram Bot API persistent binlogs created in data_dir must survive shutdown.
+        assert std.sys.Fs.exists(std.path.join(data_dir, "tqueue.binlog"))?
+
+        // Verify restart_if_needed brings a stopped manager back up cleanly.
+        let ep2 = mgr.restart_if_needed() catch {
+            err => {
+                std.r#test.fail_msg("ep2 restart_if_needed failed: $err")
+                return
+            }
+        }
+        assert mgr.is_running()
+        assert check_local_server_ready(ep2, 1_000)
+
+        // Simulate an unexpected crash with SIGKILL and verify restart_if_needed recovers.
+        let .Some(crashed_pid) = mgr.pid() else {
+            assert false
+            return
+        }
+        std.sys.Process.kill(crashed_pid.to_u64(), std.sys.SIGKILL)?
+        loop (tries: u64 = 0) {
+            if !mgr.is_running() || tries >= 40 { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+            continue(tries + 1)
+        }
+        assert !mgr.is_running()
+        let ep3 = mgr.restart_if_needed() catch {
+            err => {
+                std.r#test.fail_msg("ep3 restart_if_needed failed: $err")
+                return
+            }
+        }
+        assert mgr.is_running()
+        assert check_local_server_ready(ep3, 1_000)
+    }
+}
+
+test "SharedLocalBotApiManager reuses a single server across repeated ensure_started calls" {
+    provide {
+        std.sys.Host
+        std.Log.Null
+        http.DnsLookup
+        http.ClientFetch(local_http_fetch_config())
+    } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-shared-mgr-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let data_dir = td.join("data")?
+        let temp_dir = td.join("temp")?
+        std.sys.Fs.make_dir_all(data_dir)?
+        std.sys.Fs.make_dir_all(temp_dir)?
+
+        let cfg = ServerConfig {
+            api_id: 12345
+            api_hash: std.Redacted.new("0123456789abcdef0123456789abcdef")
+            bind_host: "127.0.0.1"
+            port: 0
+            data_dir
+            temp_dir
+            startup_timeout_ms: 10_000
+            shutdown_timeout_ms: 5_000
+            verbosity: 1
+        }
+        let shared = SharedLocalBotApiManager.new(LocalBotApiManager.new(move cfg))
+        defer shared.release(5_000)
+
+        let ep1 = shared.ensure_started()?
+        let ep2 = shared.ensure_started()?
+        assert ep1 == ep2
+        assert check_local_server_ready(ep1, 1_000)
+
+        let stopped = shared.stop(5_000)
+        assert !stopped.forced_kill
+    }
+}
+
+test "LocalBotApiManager detects premature exit quickly with redacted stderr" {
+    provide {
+        std.sys.Host
+        std.Log.Null
+        http.DnsLookup
+        http.ClientFetch(local_http_fetch_config())
+    } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-premature-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let data_dir = td.join("data")?
+        let temp_dir = td.join("temp")?
+        std.sys.Fs.make_dir_all(data_dir)?
+        std.sys.Fs.make_dir_all(temp_dir)?
+        // Use a harmless exiting binary (`/bin/false`) to verify premature-exit detection.
+        let cfg = ServerConfig {
+            api_id: 12345
+            api_hash: std.Redacted.new("0123456789abcdef0123456789abcdef")
+            bind_host: "127.0.0.1"
+            port: 0
+            data_dir
+            temp_dir
+            server_binary: .Some("/bin/false")
+            startup_timeout_ms: 5_000
+            shutdown_timeout_ms: 1_000
+        }
+        let mgr = LocalBotApiManager.new(move cfg)
+        defer mgr.close(1_000)
+
+        let res = try mgr.start()
+        assert res.is_err()
+        if res is .Err(err) {
+            assert err is .PrematureExit { .. }
+        }
+        assert !mgr.is_running()
+    }
+}
+
+test "LocalBotApiManager.start creates missing data_dir and temp_dir whose parents exist" {
+    provide {
+        std.sys.Host
+        std.Log.Null
+        http.DnsLookup
+        http.ClientFetch(local_http_fetch_config())
+    } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-mkdir-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // Parent `td` exists while `data` and `temp` do not — reproducing ~/.local/share/tgcloud.
+        let data_dir = td.join("data")?
+        let temp_dir = td.join("temp")?
+        assert !std.sys.Fs.exists(data_dir)?
+        assert !std.sys.Fs.exists(temp_dir)?
+
+        let cfg = ServerConfig {
+            api_id: 12345
+            api_hash: std.Redacted.new("0123456789abcdef0123456789abcdef")
+            bind_host: "127.0.0.1"
+            port: 0
+            data_dir: data_dir.clone()
+            temp_dir: temp_dir.clone()
+            startup_timeout_ms: 10_000
+            shutdown_timeout_ms: 5_000
+            verbosity: 1
+        }
+        let mgr = LocalBotApiManager.new(move cfg)
+        defer mgr.close(5_000)
+
+        let ep = mgr.start()?
+        assert std.sys.Fs.exists(data_dir)?
+        assert std.sys.Fs.exists(temp_dir)?
+        assert std.sys.Fs.exists(std.path.join(data_dir, "tgcloud-bot-api.lock"))?
+        assert check_local_server_ready(ep, 1_000)
+        let stopped = mgr.stop(5_000)
+        assert !stopped.forced_kill
+    }
+}

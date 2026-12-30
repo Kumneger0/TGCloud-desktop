@@ -1,0 +1,171 @@
+namespace tgcloud
+
+test "LocalEndpoint accepts loopback http URL with explicit port" {
+    let ep = LocalEndpoint.parse_local("http://127.0.0.1:8081")?
+    assert ep.host() == "127.0.0.1"
+    assert ep.port() == 8081
+    assert ep.base_url() == "http://127.0.0.1:8081"
+}
+
+test "LocalEndpoint rejects hosted Telegram API and non-loopback hosts" {
+    let hosted = try {
+        LocalEndpoint.parse_local("https://api.telegram.org")?
+    }
+    assert hosted.is_err()
+
+    let hosted_http = try {
+        LocalEndpoint.parse_local("http://api.telegram.org:80")?
+    }
+    assert hosted_http.is_err()
+
+    let wildcard = try {
+        LocalEndpoint.parse_local("http://0.0.0.0:8081")?
+    }
+    assert wildcard.is_err()
+
+    let lan = try {
+        LocalEndpoint.parse_local("http://192.168.1.5:8081")?
+    }
+    assert lan.is_err()
+
+    let missing_port = try {
+        LocalEndpoint.parse_local("http://127.0.0.1")?
+    }
+    assert missing_port.is_err()
+
+    let zero_port = try {
+        LocalEndpoint.loopback(0)?
+    }
+    assert zero_port.is_err()
+}
+
+test "ServerConfig rejects missing credentials, wildcard bind, and overlapping dirs" {
+    let no_id = ServerConfig {
+        api_id: 0
+        api_hash: std.Redacted.new("0123456789abcdef0123456789abcdef")
+        data_dir: "/tmp/tgcloud-a"
+        temp_dir: "/tmp/tgcloud-b"
+    }
+    assert (try no_id.validate()).is_err()
+
+    let no_hash = ServerConfig {
+        api_id: 12345
+        api_hash: std.Redacted.new("   ")
+        data_dir: "/tmp/tgcloud-a"
+        temp_dir: "/tmp/tgcloud-b"
+    }
+    assert (try no_hash.validate()).is_err()
+
+    let bad_host = ServerConfig {
+        api_id: 12345
+        api_hash: std.Redacted.new("0123456789abcdef0123456789abcdef")
+        bind_host: "0.0.0.0"
+        data_dir: "/tmp/tgcloud-a"
+        temp_dir: "/tmp/tgcloud-b"
+    }
+    assert (try bad_host.validate()).is_err()
+
+    let same_dir = ServerConfig {
+        api_id: 12345
+        api_hash: std.Redacted.new("0123456789abcdef0123456789abcdef")
+        data_dir: "/tmp/tgcloud-same"
+        temp_dir: "/tmp/tgcloud-same"
+    }
+    assert (try same_dir.validate()).is_err()
+
+    let valid = ServerConfig {
+        api_id: 12345
+        api_hash: std.Redacted.new("0123456789abcdef0123456789abcdef")
+        data_dir: "/tmp/tgcloud-data"
+        temp_dir: "/tmp/tgcloud-temp"
+    }
+    valid.validate()?
+}
+
+test "AppConfig validates bot token shape without echoing secret" {
+    let secret_tok = "123456:FAKE-SECRET-NEVER-ECHO"
+    let bad = AppConfig {
+        server: ServerConfig {
+            api_id: 12345
+            api_hash: std.Redacted.new("0123456789abcdef0123456789abcdef")
+            data_dir: "/tmp/tgcloud-data"
+            temp_dir: "/tmp/tgcloud-temp"
+        }
+        bot_token: std.Redacted.new("not-a-valid-token-secret")
+        channel_id: "-1001234567890"
+    }
+    let res = try bad.validate()
+    assert res.is_err()
+    if res is .Err(e) {
+        let rendered = "$e"
+        assert !rendered.contains("not-a-valid-token-secret")
+    }
+
+    let good = AppConfig {
+        server: ServerConfig {
+            api_id: 12345
+            api_hash: std.Redacted.new("0123456789abcdef0123456789abcdef")
+            data_dir: "/tmp/tgcloud-data"
+            temp_dir: "/tmp/tgcloud-temp"
+        }
+        bot_token: std.Redacted.new(secret_tok)
+        channel_id: "-1001234567890"
+    }
+    good.validate()?
+    let redacted_token = "${good.bot_token}"
+    assert redacted_token == "<REDACTED>"
+}
+
+test "redact_secrets scrubs tokens, API hashes, and /bot URL segments" {
+    let fake_token = "99999:SUPER-SECRET-TOKEN"
+    let fake_hash = "deadbeefcafebabe0123456789abcdef"
+    let raw = "POST http://127.0.0.1:8081/bot$fake_token/sendDocument hash=$fake_hash token=$fake_token"
+    let clean = redact_secrets(raw, [fake_token.clone(), fake_hash.clone()])
+    assert !clean.contains(fake_token)
+    assert !clean.contains(fake_hash)
+    assert clean.contains("/bot<REDACTED>/sendDocument")
+}
+
+test "local_file_uri percent-encodes special characters and preserves slashes" {
+    assert local_file_uri("/home/user/doc.pdf")? == "file:///home/user/doc.pdf"
+    assert local_file_uri("/tmp/my file #1?v=2%.txt")? == "file:///tmp/my%20file%20%231%3Fv%3D2%25.txt"
+    assert local_file_uri("/localhost/backup.tar.zst")? == "file:///localhost/backup.tar.zst"
+    assert local_file_uri("/tmp/café.txt")? == "file:///tmp/caf%C3%A9.txt"
+    assert (try local_file_uri("relative/path.txt")).is_err()
+}
+
+test "save_user_config writes TOML that load_app_config reloads cleanly" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-cfg-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let cfg_path = td.join("tgcloud/config.toml")?
+        let data_dir = td.join("data")?
+        let temp_dir = td.join("temp")?
+        let state_file = td.join("data/backup-jobs.json")?
+        let orig = AppConfig {
+            server: ServerConfig {
+                api_id: 12345
+                api_hash: std.Redacted.new("0123456789abcdef0123456789abcdef")
+                port: 18081
+                data_dir: data_dir.clone()
+                temp_dir: temp_dir.clone()
+            }
+            bot_token: std.Redacted.new("999111:FAKE-SAVE-RELOAD-TOKEN")
+            channel_id: "-100999888777"
+            state_file: state_file.clone()
+        }
+        save_user_config(cfg_path, orig)?
+        provide { std.sys.Env.Empty } {
+            let reloaded = load_app_config(.Some(cfg_path), .None)?
+            assert reloaded.server.api_id == 12345
+            assert reloaded.server.port == 18081
+            assert reloaded.channel_id == "-100999888777"
+            assert reloaded.server.data_dir == data_dir
+            assert reloaded.server.temp_dir == temp_dir
+            assert reloaded.state_file == state_file
+            assert reloaded.bot_token.expose() == "999111:FAKE-SAVE-RELOAD-TOKEN"
+            assert reloaded.server.api_hash.expose() == "0123456789abcdef0123456789abcdef"
+        }
+    }
+}

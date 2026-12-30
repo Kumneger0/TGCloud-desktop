@@ -1,0 +1,320 @@
+namespace tgcloud
+
+/// Summary counts produced after executing a backup upload batch.
+@derive(Copy, Eq, Show)
+pub struct BatchReport {
+    pub completed: u64 = 0
+    pub deduplicated: u64 = 0
+    pub retry_pending: u64 = 0
+    pub failed: u64 = 0
+}
+
+priv fn upload_single_job_once(
+    endpoint: LocalEndpoint,
+    bot_token: std.Redacted<str>,
+    job: BackupJob,
+    timeout_ms: u64,
+) -> Result<SentDocument, BotApiError> needs { http.Client, std.sys.Fs } {
+    try {
+        let fp = job.fingerprint()
+        verify_file_unchanged(fp)?
+        let req = SendDocumentRequest {
+            chat_id: job.chat_id.clone()
+            file_path: job.source_path.clone()
+            caption: .None
+            disable_content_type_detection: true
+        }
+        let sent = send_document_local(endpoint, bot_token, req, timeout_ms)?
+        // Ensure the source file did not change mid-upload before confirming completion.
+        verify_file_unchanged(fp)?
+        sent
+    }
+}
+
+/// Processes all currently due jobs against `endpoint` with bounded retry/backoff,
+/// deduplication, file-integrity checks, and crash-safe state persistence.
+/// This core loop accepts an optional `LocalBotApiManager` restart hook via the
+/// wrapper `run_backup_batch` and is directly unit-testable with `http.Client.Stub`.
+pub fn run_pending_uploads_on_endpoint(
+    endpoint: LocalEndpoint,
+    mut store: BackupStore,
+    bot_token: std.Redacted<str>,
+    policy: RetryPolicy,
+    seed: u64 = 1,
+) -> BatchReport needs { http.Client, std.sys.Fs, std.sys.Clock } fails { StateError } {
+    let report = BatchReport {}
+    let now_ns = std.sys.Clock.now()
+    let due_ids = store.due_job_ids(now_ns)
+
+    for i in 0..due_ids.len() {
+        let job_id = due_ids[i].clone()
+        let job = store.job_by_id(job_id)?
+
+        // Re-fingerprint right before upload to detect changes or deletions after enqueue.
+        let current_fp = fingerprint_file(job.source_path) catch {
+            BotApiError.FileNotFound { path } => {
+                store.mark_failed(job_id, "file disappeared before upload: $path")?
+                report.failed += 1
+                continue
+            }
+            err => {
+                if err.is_retryable() {
+                    let retry_at = std.sys.Clock.now() + schedule.ms(policy.base_delay_ms)
+                    store.mark_retry_pending(job_id, "$err", retry_at)?
+                    report.retry_pending += 1
+                } else {
+                    store.mark_failed(job_id, "$err")?
+                    report.failed += 1
+                }
+                continue
+            }
+        }
+        if current_fp.sha256_hex != job.sha256_hex || current_fp.file_size != job.file_size {
+            store.refresh_fingerprint(job_id, current_fp)?
+        }
+
+        // Check deduplication after re-fingerprinting (e.g. a sibling completed identical bytes).
+        if store.find_completed_duplicate(job.chat_id, current_fp.sha256_hex, current_fp.file_size) is .Some((_, mid)) {
+            let dup_doc = SentDocument {
+                message_id: mid
+                chat_id: 0
+                date: 0
+                file_id: .None
+                file_unique_id: .None
+                file_name: .None
+                file_size: .Some(current_fp.file_size)
+            }
+            store.mark_completed(job_id, dup_doc)?
+            report.deduplicated += 1
+            continue
+        }
+
+        // Persist Running state BEFORE performing the upload so crashes recover safely.
+        store.mark_running(job_id)?
+        let fresh_job = store.job_by_id(job_id)?
+        let sched = build_retry_schedule(policy)
+        let driver = sched.start_at(std.sys.Clock.now())
+        let job_seed = seed + i
+
+        loop (attempt: u64 = 0) {
+            let outcome = upload_single_job_once(
+                endpoint,
+                bot_token,
+                fresh_job,
+                policy.request_timeout_ms,
+            )
+            match outcome {
+                .Ok(doc) => {
+                    store.mark_completed(job_id, doc)?
+                    report.completed += 1
+                    break
+                }
+                .Err(err) => {
+                    if !err.is_retryable() {
+                        store.mark_failed(job_id, "$err")?
+                        report.failed += 1
+                        break
+                    }
+                    let step_now = std.sys.Clock.now()
+                    let step = driver.step(step_now, job_seed + attempt, err.retry_after_ns())
+                    match step {
+                        .Continue { delay_ns, .. } => {
+                            if delay_ns > 0 {
+                                std.sys.Clock.sleep(std.time.Duration { ns: delay_ns.to_i64() })
+                            }
+                            continue(attempt + 1)
+                        }
+                        .Done => {
+                            let next_at = step_now + (err.retry_after_ns() ?? schedule.ms(policy.max_delay_ms))
+                            store.mark_retry_pending(job_id, "$err", next_at)?
+                            report.retry_pending += 1
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    report
+}
+
+/// Helper running a backup batch after the server is already started.
+/// Separated from `run_backup_batch` so shutdown always runs cleanly regardless
+/// of which error type fails.
+priv fn execute_batch_with_manager(
+    mut manager: LocalBotApiManager,
+    mut store: BackupStore,
+    config: AppConfig,
+    endpoint: LocalEndpoint,
+    seed: u64,
+) -> BatchReport needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } fails { ManagerError, BotApiError, StateError } {
+    let bot = get_me(endpoint, config.bot_token, 15_000)?
+    let _ = verify_channel(endpoint, config.bot_token, bot.id, config.channel_id, 15_000)?
+    let policy = RetryPolicy {
+        max_retries: config.max_retries
+        request_timeout_ms: config.request_timeout_ms
+    }
+    let report = BatchReport {}
+    let now_ns = std.sys.Clock.now()
+    let due_ids = store.due_job_ids(now_ns)
+
+    for i in 0..due_ids.len() {
+        let job_id = due_ids[i].clone()
+        let job = store.job_by_id(job_id)?
+        let active_ep = manager.restart_if_needed()?
+
+        let current_fp = fingerprint_file(job.source_path) catch {
+            BotApiError.FileNotFound { path } => {
+                store.mark_failed(job_id, "file disappeared before upload: $path")?
+                report.failed += 1
+                continue
+            }
+            err => {
+                if err.is_retryable() {
+                    let retry_at = std.sys.Clock.now() + schedule.ms(policy.base_delay_ms)
+                    store.mark_retry_pending(job_id, "$err", retry_at)?
+                    report.retry_pending += 1
+                } else {
+                    store.mark_failed(job_id, "$err")?
+                    report.failed += 1
+                }
+                continue
+            }
+        }
+        if current_fp.sha256_hex != job.sha256_hex || current_fp.file_size != job.file_size {
+            store.refresh_fingerprint(job_id, current_fp)?
+        }
+        if store.find_completed_duplicate(job.chat_id, current_fp.sha256_hex, current_fp.file_size) is .Some((_, mid)) {
+            let dup_doc = SentDocument {
+                message_id: mid
+                chat_id: 0
+                date: 0
+                file_id: .None
+                file_unique_id: .None
+                file_name: .None
+                file_size: .Some(current_fp.file_size)
+            }
+            store.mark_completed(job_id, dup_doc)?
+            report.deduplicated += 1
+            continue
+        }
+
+        store.mark_running(job_id)?
+        let fresh_job = store.job_by_id(job_id)?
+        let sched = build_retry_schedule(policy)
+        let driver = sched.start_at(std.sys.Clock.now())
+
+        loop (attempt: u64 = 0) {
+            let outcome = upload_single_job_once(
+                active_ep,
+                config.bot_token,
+                fresh_job,
+                policy.request_timeout_ms,
+            )
+            match outcome {
+                .Ok(doc) => {
+                    store.mark_completed(job_id, doc)?
+                    report.completed += 1
+                    break
+                }
+                .Err(err) => {
+                    if !err.is_retryable() {
+                        store.mark_failed(job_id, "$err")?
+                        report.failed += 1
+                        break
+                    }
+                    if err is .ConnectionFailed { .. } | .ServerExited { .. } {
+                        if !manager.is_running() {
+                            active_ep = manager.restart_if_needed()?
+                        }
+                    }
+                    let step_now = std.sys.Clock.now()
+                    let step = driver.step(step_now, seed + i + attempt, err.retry_after_ns())
+                    match step {
+                        .Continue { delay_ns, .. } => {
+                            if delay_ns > 0 {
+                                std.sys.Clock.sleep(std.time.Duration { ns: delay_ns.to_i64() })
+                            }
+                            continue(attempt + 1)
+                        }
+                        .Done => {
+                            let next_at = step_now + (err.retry_after_ns() ?? schedule.ms(policy.max_delay_ms))
+                            store.mark_retry_pending(job_id, "$err", next_at)?
+                            report.retry_pending += 1
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    report
+}
+
+/// Runs a complete backup batch with managed Local Bot API server startup,
+/// bot/channel validation, crash-restart recovery, reliable uploads, and guaranteed
+/// graceful shutdown.
+pub fn run_backup_batch(
+    mut manager: LocalBotApiManager,
+    mut store: BackupStore,
+    config: AppConfig,
+    seed: u64 = 1,
+) -> BatchReport needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } fails { ManagerError, BotApiError, StateError } {
+    config.validate() catch {
+        err => fail ManagerError.Config { detail: "$err" }
+    }
+    let endpoint = manager.start()?
+    let shutdown_ms = config.server.shutdown_timeout_ms
+    let rep = execute_batch_with_manager(mut manager, mut store, config, endpoint, seed) catch {
+        ManagerError.Config { detail } => {
+            let _ = manager.stop(shutdown_ms)
+            fail ManagerError.Config { detail }
+        }
+        ManagerError.BinaryNotFound { searched } => {
+            let _ = manager.stop(shutdown_ms)
+            fail ManagerError.BinaryNotFound { searched }
+        }
+        ManagerError.BinaryNotExecutable { path } => {
+            let _ = manager.stop(shutdown_ms)
+            fail ManagerError.BinaryNotExecutable { path }
+        }
+        ManagerError.UnsupportedPlatform { detail } => {
+            let _ = manager.stop(shutdown_ms)
+            fail ManagerError.UnsupportedPlatform { detail }
+        }
+        ManagerError.PortInUse { port } => {
+            let _ = manager.stop(shutdown_ms)
+            fail ManagerError.PortInUse { port }
+        }
+        ManagerError.AlreadyLocked { lock_path, holder_pid } => {
+            let _ = manager.stop(shutdown_ms)
+            fail ManagerError.AlreadyLocked { lock_path, holder_pid }
+        }
+        ManagerError.SpawnFailed { message } => {
+            let _ = manager.stop(shutdown_ms)
+            fail ManagerError.SpawnFailed { message }
+        }
+        ManagerError.PrematureExit { exit_summary, stderr_redacted } => {
+            let _ = manager.stop(shutdown_ms)
+            fail ManagerError.PrematureExit { exit_summary, stderr_redacted }
+        }
+        ManagerError.StartupTimeout { timeout_ms, stderr_redacted } => {
+            let _ = manager.stop(shutdown_ms)
+            fail ManagerError.StartupTimeout { timeout_ms, stderr_redacted }
+        }
+        ManagerError.NotRunning => {
+            let _ = manager.stop(shutdown_ms)
+            fail ManagerError.NotRunning
+        }
+        ManagerError.Io { message } => {
+            let _ = manager.stop(shutdown_ms)
+            fail ManagerError.Io { message }
+        }
+        e => {
+            let _ = manager.stop(shutdown_ms)
+            fail e
+        }
+    }
+    let _ = manager.stop(shutdown_ms)
+    rep
+}

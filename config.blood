@@ -1,0 +1,529 @@
+namespace tgcloud
+
+/// Official Telegram Local Bot API server upload ceiling: 2000 MiB.
+pub const MAX_LOCAL_UPLOAD_BYTES: u64 = 2_097_152_000
+
+/// Loopback host enforced for all Local Bot API traffic.
+pub const LOOPBACK_HOST: str = "127.0.0.1"
+
+/// Structured configuration errors that never include raw secret values.
+@derive(Eq, Show)
+pub enum ConfigError {
+    MissingCredential { field: str, message: str }
+    InvalidValue { field: str, message: str }
+    DisallowedHost { host: str, message: str }
+    LoadFailed { message: str }
+}
+
+/// Validated loopback HTTP endpoint for the managed Local Bot API server.
+@derive(Eq)
+pub struct LocalEndpoint {
+    priv host: str
+    priv port: u16
+}
+
+/// Creates a loopback endpoint bound strictly to `127.0.0.1:<port>`.
+pub fn LocalEndpoint.loopback(port: u16) -> LocalEndpoint fails { ConfigError } {
+    if port == 0 {
+        fail ConfigError.InvalidValue {
+            field: "port"
+            message: "port must be greater than 0"
+        }
+    }
+    LocalEndpoint { host: LOOPBACK_HOST, port }
+}
+
+/// Parses and validates a Local Bot API endpoint URL.
+/// Accepts only `http://127.0.0.1:<port>` (rejecting `api.telegram.org`, HTTPS,
+/// wildcard addresses, and remote hosts).
+pub fn LocalEndpoint.parse_local(raw: str) -> LocalEndpoint fails { ConfigError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail ConfigError.InvalidValue {
+            field: "endpoint"
+            message: "endpoint URL must not be empty"
+        }
+    }
+    let parsed = std.url.parse(trimmed) catch {
+        std.Malformed { .. } => fail ConfigError.InvalidValue {
+            field: "endpoint"
+            message: "endpoint URL is malformed"
+        }
+    }
+    if parsed.host == "api.telegram.org" || parsed.host.ends_with(".api.telegram.org") {
+        fail ConfigError.DisallowedHost {
+            host: parsed.host.clone()
+            message: "hosted Telegram Bot API (api.telegram.org) is forbidden; use the local server on 127.0.0.1"
+        }
+    }
+    if parsed.scheme != "http" {
+        fail ConfigError.InvalidValue {
+            field: "endpoint"
+            message: "local Bot API server uses plain http:// on loopback 127.0.0.1"
+        }
+    }
+    if parsed.host != LOOPBACK_HOST {
+        fail ConfigError.DisallowedHost {
+            host: parsed.host.clone()
+            message: "local Bot API endpoint must bind strictly to 127.0.0.1"
+        }
+    }
+    let .Some(port) = parsed.port else {
+        fail ConfigError.InvalidValue {
+            field: "endpoint"
+            message: "local Bot API endpoint must specify an explicit port"
+        }
+    }
+    LocalEndpoint.loopback(port)?
+}
+
+/// Host string (`"127.0.0.1"`).
+pub fn LocalEndpoint.host(e: LocalEndpoint) -> str {
+    e.host.clone()
+}
+
+/// TCP port number.
+pub fn LocalEndpoint.port(e: LocalEndpoint) -> u16 {
+    e.port
+}
+
+/// Base URL without bot token (`"http://127.0.0.1:<port>"`), safe for logging.
+pub fn LocalEndpoint.base_url(e: LocalEndpoint) -> str {
+    "http://${e.host}:${e.port}"
+}
+
+/// Builds the full authenticated Bot API method URL. Never log the return value.
+pub fn LocalEndpoint.bot_method_url(
+    e: LocalEndpoint,
+    token: std.Redacted<str>,
+    method: str,
+) -> str {
+    let raw_token: view str = token.expose()
+    "http://${e.host}:${e.port}/bot$raw_token/$method"
+}
+
+/// Configuration for launching Telegram's Local Bot API server child process.
+pub struct ServerConfig {
+    pub api_id: i64 = 0
+    pub api_hash: std.Redacted<str>
+    pub bind_host: str = "127.0.0.1"
+    pub port: u16 = 0
+    pub data_dir: str = ""
+    pub temp_dir: str = ""
+    pub server_binary: Option<str> = .None
+    pub startup_timeout_ms: u64 = 15_000
+    pub shutdown_timeout_ms: u64 = 10_000
+    pub verbosity: u8 = 1
+}
+
+/// Full TGCloud application configuration.
+pub struct AppConfig {
+    pub server: ServerConfig
+    pub bot_token: std.Redacted<str>
+    pub channel_id: str = ""
+    pub state_file: str = ""
+    pub max_retries: u64 = 5
+    pub request_timeout_ms: u64 = 120_000
+}
+
+/// Validates server configuration without echoing secret values in errors.
+pub fn ServerConfig.validate(c: ServerConfig) fails { ConfigError } {
+    if c.api_id <= 0 {
+        fail ConfigError.MissingCredential {
+            field: "api_id"
+            message: "TELEGRAM_API_ID must be a positive integer obtained from https://my.telegram.org"
+        }
+    }
+    let raw_hash: view str = c.api_hash.expose()
+    if raw_hash.trim().is_empty() {
+        fail ConfigError.MissingCredential {
+            field: "api_hash"
+            message: "TELEGRAM_API_HASH must be set (obtained from https://my.telegram.org)"
+        }
+    }
+    if c.bind_host != LOOPBACK_HOST {
+        fail ConfigError.DisallowedHost {
+            host: c.bind_host.clone()
+            message: "Local Bot API server must bind exclusively to 127.0.0.1"
+        }
+    }
+    if c.data_dir.trim().is_empty() {
+        fail ConfigError.InvalidValue {
+            field: "data_dir"
+            message: "persistent data_dir must not be empty"
+        }
+    }
+    if c.temp_dir.trim().is_empty() {
+        fail ConfigError.InvalidValue {
+            field: "temp_dir"
+            message: "ephemeral temp_dir must not be empty"
+        }
+    }
+    if std.path.normalize(c.data_dir) == std.path.normalize(c.temp_dir) {
+        fail ConfigError.InvalidValue {
+            field: "temp_dir"
+            message: "temp_dir must be distinct from persistent data_dir"
+        }
+    }
+    if c.startup_timeout_ms == 0 {
+        fail ConfigError.InvalidValue {
+            field: "startup_timeout_ms"
+            message: "startup_timeout_ms must be greater than 0"
+        }
+    }
+    if c.shutdown_timeout_ms == 0 {
+        fail ConfigError.InvalidValue {
+            field: "shutdown_timeout_ms"
+            message: "shutdown_timeout_ms must be greater than 0"
+        }
+    }
+}
+
+priv fn validate_bot_token_shape(token: view str) -> bool {
+    let trimmed = token.trim()
+    if trimmed.is_empty() { return false }
+    let colon = trimmed.find(":") catch {
+        NotFound => return false
+    }
+    if colon == 0 || colon + 1 >= trimmed.len() {
+        return false
+    }
+    let id_part: view str = trimmed[..colon]
+    for i in 0..id_part.len() {
+        let b = id_part.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates full application configuration without leaking credentials.
+pub fn AppConfig.validate(c: AppConfig) fails { ConfigError } {
+    c.server.validate()?
+    let raw_token: view str = c.bot_token.expose()
+    if raw_token.trim().is_empty() {
+        fail ConfigError.MissingCredential {
+            field: "bot_token"
+            message: "TGCLOUD_BOT_TOKEN must be set (create a bot via @BotFather)"
+        }
+    }
+    if !validate_bot_token_shape(raw_token) {
+        fail ConfigError.InvalidValue {
+            field: "bot_token"
+            message: "bot token must have the form <numeric_bot_id>:<secret>"
+        }
+    }
+    if c.channel_id.trim().is_empty() {
+        fail ConfigError.MissingCredential {
+            field: "channel_id"
+            message: "TGCLOUD_CHANNEL_ID must be set to your private channel ID (e.g. -100...)"
+        }
+    }
+    if c.request_timeout_ms == 0 {
+        fail ConfigError.InvalidValue {
+            field: "request_timeout_ms"
+            message: "request_timeout_ms must be greater than 0"
+        }
+    }
+}
+
+priv fn redact_bot_url_segments(input: str) -> str {
+    let marker = "/bot"
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    loop (pos: u64 = 0) {
+        if pos >= input.len() { break }
+        let idx = input.find_from(marker, pos) catch {
+            NotFound => {
+                out.push_str(input[pos..])
+                break
+            }
+        }
+        out.push_str(input[pos..idx])
+        let after = idx + marker.len()
+        let slash = input.find_from("/", after) catch {
+            NotFound => {
+                // No trailing slash: redact through end of token-like segment.
+                out.push_str("/bot<REDACTED>")
+                break
+            }
+        }
+        out.push_str("/bot<REDACTED>/")
+        continue(slash + 1)
+    }
+    out.to_str() ?? input.clone()
+}
+
+/// Replaces any known secret strings and `/bot<token>/` URL segments with `"<REDACTED>"`.
+pub fn redact_secrets(text: str, secrets: [str]) -> str {
+    let result = redact_bot_url_segments(text)
+    for secret in secrets {
+        if !secret.is_empty() {
+            result = result.replace(secret, "<REDACTED>")
+        }
+    }
+    result
+}
+
+priv fn is_unreserved_uri_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') ||
+        (b >= 'a' && b <= 'z') ||
+        (b >= '0' && b <= '9') ||
+        b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+/// Builds a `file:///...` URI matching `telegram-bot-api`'s `get_local_file_path`.
+/// Requires an absolute POSIX path with no NUL bytes.
+pub fn local_file_uri(abs_path: str) -> str fails { ConfigError } {
+    if abs_path.is_empty() || abs_path.byte(0) != '/' {
+        fail ConfigError.InvalidValue {
+            field: "file_path"
+            message: "local file URI requires an absolute POSIX path starting with '/'"
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(abs_path.len() + 16)
+    out.push_str("file://")
+    for i in 0..abs_path.len() {
+        let b = abs_path.byte(i)
+        if b == 0 {
+            fail ConfigError.InvalidValue {
+                field: "file_path"
+                message: "file path must not contain NUL bytes"
+            }
+        }
+        if b == '/' || is_unreserved_uri_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15).to_u64()))
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail ConfigError.InvalidValue {
+            field: "file_path"
+            message: "encoded file URI is not valid UTF-8"
+        }
+    }
+}
+
+priv fn default_data_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "tgcloud")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return std.path.join(home, ".local/share/tgcloud")
+    }
+    ".tgcloud"
+}
+
+priv fn default_temp_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(rt) {
+        return std.path.join(rt, "tgcloud-bot-api")
+    }
+    if std.sys.Env.var_non_empty("TMPDIR") is .Some(tmp) {
+        return std.path.join(tmp, "tgcloud-bot-api")
+    }
+    "/tmp/tgcloud-bot-api"
+}
+
+priv fn parse_optional_u16(snap: config.Snapshot, key: str, fallback: u16) -> u16 fails { ConfigError } {
+    let .Some(raw) = snap.get_str(key) else { return fallback }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return fallback }
+    let v = std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } | std.Overflow => fail ConfigError.InvalidValue {
+            field: key.clone()
+            message: "must be an integer between 0 and 65535"
+        }
+    }
+    if v > 65535 {
+        fail ConfigError.InvalidValue {
+            field: key.clone()
+            message: "must be an integer between 0 and 65535"
+        }
+    }
+    v.to_u16()
+}
+
+priv fn parse_optional_u64(snap: config.Snapshot, key: str, fallback: u64) -> u64 fails { ConfigError } {
+    let .Some(raw) = snap.get_str(key) else { return fallback }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return fallback }
+    std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } | std.Overflow => fail ConfigError.InvalidValue {
+            field: key.clone()
+            message: "must be a non-negative integer"
+        }
+    }
+}
+
+priv fn parse_optional_i64(snap: config.Snapshot, key: str, fallback: i64) -> i64 fails { ConfigError } {
+    let .Some(raw) = snap.get_str(key) else { return fallback }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return fallback }
+    std.num.parse_i64(trimmed) catch {
+        std.Malformed { .. } | std.Overflow => fail ConfigError.InvalidValue {
+            field: key.clone()
+            message: "must be a valid integer"
+        }
+    }
+}
+
+priv fn snap_str_or(snap: config.Snapshot, key: str, move fallback: str) -> str {
+    if snap.get_str(key) is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    fallback
+}
+
+/// Default per-user configuration file path (`$XDG_CONFIG_HOME/tgcloud/config.toml`
+/// or `$HOME/.config/tgcloud/config.toml`).
+pub fn default_config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "tgcloud/config.toml")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return std.path.join(home, ".config/tgcloud/config.toml")
+    }
+    ".tgcloud/config.toml"
+}
+
+priv fn toml_escape_string(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 2)
+    out.push_byte('"')
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+/// Persists validated `AppConfig` atomically to `path` (POSIX mode `0600` for new files
+/// via `std.sys.Fs.write`).
+pub fn save_user_config(path: str, cfg: AppConfig) needs { std.sys.Fs } fails { ConfigError } {
+    let parent_opt: Option<str> = (try std.path.parent(path)).ok()
+    if parent_opt is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind, path: err_path } => fail ConfigError.LoadFailed {
+                message: "failed to create config directory '$err_path': $kind"
+            }
+        }
+    }
+    let api_hash_val: str = cfg.server.api_hash.expose().to_owned()
+    let bot_token_val: str = cfg.bot_token.expose().to_owned()
+    let content = ""
+    content.push("# TGCloud user configuration (keep private; do not commit)\n")
+    content.push("TELEGRAM_API_ID = ${toml_escape_string("${cfg.server.api_id}")}\n")
+    content.push("TELEGRAM_API_HASH = ${toml_escape_string(api_hash_val)}\n")
+    content.push("TGCLOUD_BOT_TOKEN = ${toml_escape_string(bot_token_val)}\n")
+    content.push("TGCLOUD_CHANNEL_ID = ${toml_escape_string(cfg.channel_id)}\n")
+    content.push("TGCLOUD_DATA_DIR = ${toml_escape_string(cfg.server.data_dir)}\n")
+    content.push("TGCLOUD_TEMP_DIR = ${toml_escape_string(cfg.server.temp_dir)}\n")
+    content.push("TGCLOUD_PORT = ${toml_escape_string("${cfg.server.port}")}\n")
+    if !cfg.state_file.is_empty() {
+        content.push("TGCLOUD_STATE_FILE = ${toml_escape_string(cfg.state_file)}\n")
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(content)) catch {
+        std.sys.IoError { kind, path: err_path } => fail ConfigError.LoadFailed {
+            message: "failed to write config file '$err_path': $kind"
+        }
+    }
+}
+
+/// Loads `AppConfig` using Blood's `config.Loader` from the user config file,
+/// optional TOML, optional `.env`, and environment variables (env wins),
+/// without echoing secrets in errors.
+pub fn load_app_config(
+    toml_path: Option<str>,
+    dotenv_path: Option<str>,
+) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    let loader = config.Loader.new()
+    let user_cfg = default_config_path()
+    let skip_user = match toml_path {
+        .Some(tp) => tp == user_cfg
+        .None => false
+    }
+    if !skip_user {
+        loader = loader.with_toml_file(user_cfg, true)
+    }
+    if toml_path is .Some(tp) {
+        loader = loader.with_toml_file(tp, true)
+    }
+    if dotenv_path is .Some(dp) {
+        loader = loader.with_dotenv_file(dp, true)
+    }
+    let env_keys: [str; 12] = [
+        "TELEGRAM_API_ID",
+        "TELEGRAM_API_HASH",
+        "TGCLOUD_BOT_TOKEN",
+        "TGCLOUD_CHANNEL_ID",
+        "TGCLOUD_DATA_DIR",
+        "TGCLOUD_TEMP_DIR",
+        "TGCLOUD_PORT",
+        "TGCLOUD_BIND_HOST",
+        "TGCLOUD_BOT_API_BIN",
+        "TGCLOUD_STATE_FILE",
+        "TGCLOUD_STARTUP_TIMEOUT_MS",
+        "TGCLOUD_SHUTDOWN_TIMEOUT_MS",
+    ]
+    loader = loader.with_env_keys(env_keys)
+    let snap = loader.finish() catch {
+        config.Error { .. } => fail ConfigError.LoadFailed {
+            message: "failed to parse configuration sources"
+        }
+    }
+
+    let api_id = parse_optional_i64(snap, "TELEGRAM_API_ID", 0)?
+    let api_hash_raw = snap_str_or(snap, "TELEGRAM_API_HASH", "")
+    let bot_token_raw = snap_str_or(snap, "TGCLOUD_BOT_TOKEN", "")
+    let channel_id = snap_str_or(snap, "TGCLOUD_CHANNEL_ID", "")
+    let data_dir = snap_str_or(snap, "TGCLOUD_DATA_DIR", default_data_root())
+    let temp_dir = snap_str_or(snap, "TGCLOUD_TEMP_DIR", default_temp_root())
+    let bind_host = snap_str_or(snap, "TGCLOUD_BIND_HOST", LOOPBACK_HOST.clone())
+    let port = parse_optional_u16(snap, "TGCLOUD_PORT", 0)?
+    let startup_timeout_ms = parse_optional_u64(snap, "TGCLOUD_STARTUP_TIMEOUT_MS", 15_000)?
+    let shutdown_timeout_ms = parse_optional_u64(snap, "TGCLOUD_SHUTDOWN_TIMEOUT_MS", 10_000)?
+    let server_binary: Option<str> = if snap.get_str("TGCLOUD_BOT_API_BIN") is .Some(bin) {
+        let t = bin.trim()
+        if t.is_empty() { .None } else { .Some(t) }
+    } else {
+        .None
+    }
+    let state_file = snap_str_or(snap, "TGCLOUD_STATE_FILE", std.path.join(data_dir, "backup-jobs.json"))
+
+    let cfg = AppConfig {
+        server: ServerConfig {
+            api_id
+            api_hash: std.Redacted.new(move api_hash_raw)
+            bind_host
+            port
+            data_dir
+            temp_dir
+            server_binary
+            startup_timeout_ms
+            shutdown_timeout_ms
+        }
+        bot_token: std.Redacted.new(move bot_token_raw)
+        channel_id
+        state_file
+    }
+    cfg.validate()?
+    cfg
+}

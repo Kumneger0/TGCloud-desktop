@@ -1,0 +1,494 @@
+namespace tgcloud
+
+/// Coarse file classification used to pick category icons and colors in the browser UI.
+@derive(Copy, Eq, Show)
+pub enum FileCategory {
+    Dir
+    Image
+    Video
+    Audio
+    Pdf
+    Archive
+    Code
+    Document
+    Other
+}
+
+/// Inline Telegram backup state shown next to each file or folder in the browser.
+@derive(Copy, Eq, Show)
+pub enum SyncBadge {
+    Synced { msg_id: i64 }
+    Changed
+    Queued
+    RetryPending
+    Failed
+    Local
+    FolderSynced { count: u64 }
+}
+
+/// Sort key for directory and vault listings.
+@derive(Copy, Eq, Show)
+pub enum SortField {
+    Name
+    Size
+    Modified
+}
+
+/// Display layout for the file browser viewport.
+@derive(Copy, Eq, Show)
+pub enum ViewMode {
+    List
+    Grid
+}
+
+/// Sidebar quick-access location (standard XDG folder or virtual Telegram Vault).
+@derive(Eq, Show)
+pub struct QuickPlace {
+    pub id: str
+    pub label: str
+    pub path: str
+    pub is_vault: bool
+}
+
+/// One clickable segment in the browser breadcrumb bar.
+@derive(Eq, Show)
+pub struct BreadcrumbSegment {
+    pub label: str
+    pub path: str
+}
+
+/// One file or folder row/card rendered by the built-in Linux file browser.
+@derive(Eq, Show)
+pub struct BrowserEntry {
+    pub path: str
+    pub name: str
+    pub is_dir: bool
+    pub category: FileCategory
+    pub size: u64
+    pub modified_ns: i64
+    pub hidden: bool
+    pub sync_badge: SyncBadge
+}
+
+/// Returns an ASCII-lowercased copy of `s` while preserving UTF-8 bytes untouched.
+pub fn ascii_lower_str(s: str) -> str {
+    let raw: [u8] = s
+    let out: Vec<u8> = []
+    for b in raw {
+        out.push(std.text.ascii_lower(b))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Classifies a filename into a display category using its lowercase extension.
+pub fn classify_file_category(name: str, is_dir: bool) -> FileCategory {
+    if is_dir {
+        return .Dir
+    }
+    let ext = std.path.extension(name) catch {
+        NotFound => return .Other
+    }
+    let lower = ascii_lower_str(ext)
+    match lower {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "heic" | "avif" | "ico" => .Image
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v" | "flv" => .Video
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "opus" | "aac" => .Audio
+        "pdf" => .Pdf
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" => .Archive
+        "blood" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "h" | "cpp" | "hpp" | "java" | "sh" | "zsh" | "bash" | "toml" | "json" | "yaml" | "yml" | "sql" | "html" | "css" | "xml" => .Code
+        "md" | "txt" | "doc" | "docx" | "odt" | "rtf" | "csv" | "xls" | "xlsx" | "ppt" | "pptx" => .Document
+        _ => .Other
+    }
+}
+
+/// Formats a Unix-epoch wall timestamp into a short relative label against `now_ns`.
+pub fn format_relative_time(modified_ns: i64, now_ns: i64) -> str {
+    if modified_ns <= 0 || now_ns <= 0 {
+        return "—"
+    }
+    if modified_ns > now_ns {
+        return "Just now"
+    }
+    let diff_s = (now_ns - modified_ns) / 1_000_000_000
+    if diff_s < 60 {
+        return "Just now"
+    }
+    if diff_s < 3_600 {
+        let mins = diff_s / 60
+        return "${mins}m ago"
+    }
+    if diff_s < 86_400 {
+        let hrs = diff_s / 3_600
+        return "${hrs}h ago"
+    }
+    if diff_s < 2_592_000 {
+        let days = diff_s / 86_400
+        return "${days}d ago"
+    }
+    if diff_s < 31_536_000 {
+        let months = diff_s / 2_592_000
+        return "${months}mo ago"
+    }
+    let years = diff_s / 31_536_000
+    "${years}y ago"
+}
+
+/// Returns the parent directory of an absolute POSIX path, or `.None` at root `/`.
+pub fn parent_dir_of(path: str) -> Option<str> {
+    if path.is_empty() || path == "/" {
+        return .None
+    }
+    let p = std.path.parent(path) catch {
+        NotFound => return .None
+    }
+    if p.is_empty() {
+        return .Some("/")
+    }
+    .Some(p)
+}
+
+priv fn trim_trailing_slashes(path: str) -> str {
+    let raw: [u8] = path
+    let end = raw.len
+    let trimmed = loop (n: u64 = end) {
+        if n <= 1 { break n }
+        if raw[n - 1] != 47u8 { break n }
+        continue(n - 1)
+    }
+    if trimmed == end {
+        return path.clone()
+    }
+    std.text.from_utf8_lossy(raw[0..trimmed])
+}
+
+/// Builds clickable breadcrumb segments anchored at `Home` when `dir_path` is inside `home_dir`.
+pub fn build_breadcrumbs(dir_path: str, home_dir: str) -> Vec<BreadcrumbSegment> {
+    let crumbs: Vec<BreadcrumbSegment> = []
+    let clean_dir = trim_trailing_slashes(dir_path)
+    let clean_home = trim_trailing_slashes(home_dir)
+
+    let under_home = !clean_home.is_empty() && clean_home != "/" && (
+        clean_dir == clean_home || std.text.starts_with(clean_dir, "$clean_home/")
+    )
+
+    let (base_path, rel_start) = if under_home {
+        crumbs.push(BreadcrumbSegment { label: "Home", path: clean_home.clone() })
+        if clean_dir == clean_home {
+            return crumbs
+        }
+        (clean_home.clone(), clean_home.len() + 1)
+    } else {
+        crumbs.push(BreadcrumbSegment { label: "/", path: "/" })
+        if clean_dir == "/" || clean_dir.is_empty() {
+            return crumbs
+        }
+        let start: u64 = if std.text.starts_with(clean_dir, "/") { 1 } else { 0 }
+        ("/", start)
+    }
+
+    let acc = base_path
+    let raw: [u8] = clean_dir
+    let pos = rel_start
+    while pos < raw.len {
+        while pos < raw.len && raw[pos] == 47u8 {
+            pos += 1
+        }
+        if pos >= raw.len { break }
+        let seg_start = pos
+        while pos < raw.len && raw[pos] != 47u8 {
+            pos += 1
+        }
+        let seg = std.text.from_utf8_lossy(raw[seg_start..pos])
+        if !seg.is_empty() {
+            acc = std.path.join(acc, seg)
+            crumbs.push(BreadcrumbSegment { label: seg, path: acc.clone() })
+        }
+    }
+    crumbs
+}
+
+/// Discovers existing standard Linux user directories plus the virtual Telegram Vault place.
+pub fn detect_quick_places() -> Vec<QuickPlace> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let places: Vec<QuickPlace> = [
+        QuickPlace { id: "home", label: "Home", path: home.clone(), is_vault: false },
+    ]
+    let candidates: [(str, str); 5] = [
+        ("desktop", "Desktop"),
+        ("documents", "Documents"),
+        ("downloads", "Downloads"),
+        ("pictures", "Pictures"),
+        ("videos", "Videos"),
+    ]
+    for pair in candidates {
+        let candidate_path = std.path.join(home, pair.1)
+        let st = (try std.sys.Fs.stat(candidate_path)).ok()
+        if st is .Some(info) && info.kind is .Dir {
+            places.push(QuickPlace {
+                id: pair.0.clone()
+                label: pair.1.clone()
+                path: candidate_path
+                is_vault: false
+            })
+        }
+    }
+    places.push(QuickPlace { id: "vault", label: "Telegram Vault", path: "", is_vault: true })
+    places
+}
+
+priv fn contains_str(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes the inline sync badge for a file path by checking the newest matching job.
+pub fn compute_file_sync_badge(
+    path: str,
+    size: u64,
+    modified_ns: i64,
+    jobs: [BackupJob],
+) -> SyncBadge {
+    let n = jobs.len
+    if n == 0 {
+        return .Local
+    }
+    for offset in 0..n {
+        let j = jobs[n - 1 - offset]
+        if j.source_path != path { continue }
+        match j.status {
+            .Completed => {
+                let same_size = j.file_size == size
+                let same_mtime = j.modified_ns == 0 || modified_ns == 0 || j.modified_ns == modified_ns
+                if same_size && same_mtime {
+                    return .Synced { msg_id: j.telegram_message_id ?? 0 }
+                }
+                return .Changed
+            }
+            .Queued | .Running => return .Queued
+            .RetryPending => return .RetryPending
+            .Failed => return .Failed
+        }
+    }
+    .Local
+}
+
+/// Counts unique completed backup paths located under `folder_path`.
+pub fn count_synced_in_folder(folder_path: str, jobs: [BackupJob]) -> u64 {
+    let clean = trim_trailing_slashes(folder_path)
+    let prefix = if clean == "/" { "/" } else { "$clean/" }
+    let seen: Vec<str> = []
+    for j in jobs {
+        if !(j.status is .Completed) { continue }
+        if std.text.starts_with(j.source_path, prefix) && !contains_str(seen.view_of(), j.source_path) {
+            seen.push(j.source_path.clone())
+        }
+    }
+    seen.len()
+}
+
+priv fn invert_ordering(ord: std.Ordering) -> std.Ordering {
+    match ord {
+        .Less => .Greater
+        .Equal => .Equal
+        .Greater => .Less
+    }
+}
+
+priv fn compare_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn compare_i64(a: i64, b: i64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn compare_entries(a: BrowserEntry, b: BrowserEntry, sort_by: SortField, sort_asc: bool) -> std.Ordering {
+    if a.is_dir && !b.is_dir {
+        return .Less
+    }
+    if !a.is_dir && b.is_dir {
+        return .Greater
+    }
+    let name_ord = std.text.cmp(ascii_lower_str(a.name), ascii_lower_str(b.name))
+    let raw_ord = match sort_by {
+        .Name => name_ord
+        .Size => {
+            let s_ord = compare_u64(a.size, b.size)
+            if s_ord is .Equal { name_ord } else { s_ord }
+        }
+        .Modified => {
+            let m_ord = compare_i64(a.modified_ns, b.modified_ns)
+            if m_ord is .Equal { name_ord } else { m_ord }
+        }
+    }
+    if sort_asc { raw_ord } else { invert_ordering(raw_ord) }
+}
+
+/// Lists `dir_path`, applies hidden/search filters, attaches inline Telegram sync badges,
+/// and sorts with folders always grouped before files.
+pub fn list_directory(
+    dir_path: str,
+    show_hidden: bool,
+    query: str,
+    sort_by: SortField,
+    sort_asc: bool,
+    jobs: [BackupJob],
+) -> Result<Vec<BrowserEntry>, str> needs { std.sys.Fs } {
+    let raw_entries = std.sys.Fs.list(dir_path) catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("Cannot read folder '$dir_path': $kind")
+        }
+    }
+    let q_lower = ascii_lower_str(query.trim())
+    let entries: Vec<BrowserEntry> = []
+    for entry in raw_entries {
+        let is_hidden = entry.hidden || std.text.starts_with(entry.name, ".")
+        if !show_hidden && is_hidden { continue }
+        if !q_lower.is_empty() && !ascii_lower_str(entry.name).contains(q_lower) { continue }
+
+        let full_path = std.path.join(dir_path, entry.name)
+        let st_opt = (try std.sys.Fs.stat(full_path)).ok()
+        let (is_dir, size, modified_ns) = match st_opt {
+            .Some(st) => (st.kind is .Dir, st.len, st.modified.ns)
+            .None => (entry.kind is .Dir, 0u64, 0i64)
+        }
+        let category = classify_file_category(entry.name, is_dir)
+        let sync_badge: SyncBadge = if is_dir {
+            let count = count_synced_in_folder(full_path, jobs)
+            if count > 0 { .FolderSynced { count } } else { .Local }
+        } else {
+            compute_file_sync_badge(full_path, size, modified_ns, jobs)
+        }
+        entries.push(BrowserEntry {
+            path: full_path
+            name: entry.name.clone()
+            is_dir
+            category
+            size
+            modified_ns
+            hidden: is_hidden
+            sync_badge
+        })
+    }
+    entries.sort_by({ a, b => compare_entries(a, b, sort_by, sort_asc) })
+    .Ok(move entries)
+}
+
+/// Returns deduplicated completed backups for the virtual Telegram Vault place.
+pub fn list_vault_entries(
+    query: str,
+    sort_by: SortField,
+    sort_asc: bool,
+    jobs: [BackupJob],
+) -> Vec<BrowserEntry> {
+    let q_lower = ascii_lower_str(query.trim())
+    let seen: Vec<str> = []
+    let entries: Vec<BrowserEntry> = []
+    let n = jobs.len
+    if n == 0 {
+        return entries
+    }
+    for offset in 0..n {
+        let j = jobs[n - 1 - offset]
+        if !(j.status is .Completed) { continue }
+        if contains_str(seen.view_of(), j.source_path) { continue }
+        seen.push(j.source_path.clone())
+        if !q_lower.is_empty() {
+            let name_hit = ascii_lower_str(j.file_name).contains(q_lower)
+            let path_hit = ascii_lower_str(j.source_path).contains(q_lower)
+            if !name_hit && !path_hit { continue }
+        }
+        entries.push(BrowserEntry {
+            path: j.source_path.clone()
+            name: j.file_name.clone()
+            is_dir: false
+            category: classify_file_category(j.file_name, false)
+            size: j.file_size
+            modified_ns: j.updated_at_ns
+            hidden: false
+            sync_badge: .Synced { msg_id: j.telegram_message_id ?? 0 }
+        })
+    }
+    entries.sort_by({ a, b => compare_entries(a, b, sort_by, sort_asc) })
+    entries
+}
+
+struct WalkFrame {
+    path: str
+    depth: u64
+}
+
+/// Expands selected file and folder paths into a deduplicated list of regular files.
+/// Skips symlinks during directory recursion to avoid cycles, and bounds file count and depth.
+pub fn expand_selection_to_files(
+    selected_paths: [str],
+    max_files: u64,
+    max_depth: u64,
+) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if max_files == 0 {
+        return out
+    }
+    let stack: Vec<WalkFrame> = []
+    for p in selected_paths {
+        stack.push(WalkFrame { path: p.clone(), depth: 0 })
+    }
+    while stack.len() > 0 && out.len() < max_files {
+        let frame = stack.pop() catch {
+            std.NotFound => break
+        }
+        let st_opt = (try std.sys.Fs.stat(frame.path)).ok()
+        let .Some(st) = st_opt else { continue }
+        match st.kind {
+            .File => {
+                if !contains_str(out.view_of(), frame.path) {
+                    out.push(frame.path)
+                }
+            }
+            .Dir => {
+                if frame.depth >= max_depth { continue }
+                let children = (try std.sys.Fs.list(frame.path)).ok()
+                let .Some(list) = children else { continue }
+                for child in list {
+                    if child.kind is .Symlink { continue }
+                    let child_path = std.path.join(frame.path, child.name)
+                    if child.kind is .Dir {
+                        stack.push(WalkFrame { path: child_path, depth: frame.depth + 1 })
+                    } else if child.kind is .File {
+                        stack.push(WalkFrame { path: child_path, depth: frame.depth + 1 })
+                    }
+                }
+            }
+            _ => continue
+        }
+    }
+    out
+}
+
+/// Sums the byte size of unique completed backup entries for the sidebar storage card.
+/// Deduplicates by both `source_path` (newest version wins) and content `sha256_hex`.
+pub fn total_completed_bytes(jobs: [BackupJob]) -> u64 {
+    let seen_paths: Vec<str> = []
+    let seen_hashes: Vec<str> = []
+    let total: u64 = 0
+    let n = jobs.len
+    if n == 0 {
+        return 0
+    }
+    for offset in 0..n {
+        let j = jobs[n - 1 - offset]
+        if !(j.status is .Completed) { continue }
+        if contains_str(seen_paths.view_of(), j.source_path) { continue }
+        seen_paths.push(j.source_path.clone())
+        if !j.sha256_hex.is_empty() {
+            if contains_str(seen_hashes.view_of(), j.sha256_hex) { continue }
+            seen_hashes.push(j.sha256_hex.clone())
+        }
+        total += j.file_size
+    }
+    total
+}

@@ -1,0 +1,100 @@
+namespace tgcloud
+
+test "fingerprint_file computes exact streaming SHA-256 vectors" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-fp-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let empty_path = td.join("empty.bin")?
+        std.sys.Fs.write(empty_path, [])?
+        let empty_fp = fingerprint_file(empty_path)?
+        assert empty_fp.file_size == 0
+        assert empty_fp.sha256_hex == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+        let hello_path = td.join("hello.txt")?
+        std.sys.Fs.write(hello_path, std.bytes.of_str("hello world\n"))?
+        let hello_fp = fingerprint_file(hello_path)?
+        assert hello_fp.file_size == 12
+        assert hello_fp.sha256_hex == "a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447"
+    }
+}
+
+test "BackupStore recovers Running jobs on reload and deduplicates Completed uploads" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Fixed } {
+            let td = std.r#test.TempDir.with_prefix("tgcloud-state-")?
+            defer std.r#test.TempDir.close_quiet(move td)
+
+            let state_path = td.join("jobs.json")?
+            let src_path = td.join("photo.bin")?
+            let dup_path = td.join("photo-copy.bin")?
+            std.sys.Fs.write(src_path, std.bytes.of_str("identical bytes"))?
+            std.sys.Fs.write(dup_path, std.bytes.of_str("identical bytes"))?
+
+            let store = BackupStore.open(state_path)?
+            let enq = store.enqueue_file("-1001", src_path)?
+            let job_id = match enq {
+                .Queued { job_id } => job_id
+                _ => {
+                    assert false
+                    ""
+                }
+            }
+            // Re-enqueueing same active file returns AlreadyQueued.
+            let again = store.enqueue_file("-1001", src_path)?
+            assert again == .AlreadyQueued { job_id: job_id.clone() }
+
+            // Simulate crash mid-upload by marking Running and reopening from disk.
+            store.mark_running(job_id)?
+            let reopened = BackupStore.open(state_path)?
+            let recovered = reopened.job_by_id(job_id)?
+            assert recovered.status is .RetryPending
+            assert recovered.attempt_count == 1
+
+            // Mark complete with confirmed message ID, then verify dedup on copy with same bytes.
+            let doc = SentDocument {
+                message_id: 777
+                chat_id: -1001
+                date: 1700000001
+                file_id: .Some("f1")
+                file_unique_id: .Some("fu1")
+                file_name: .Some("photo.bin")
+                file_size: .Some(15)
+            }
+            reopened.mark_completed(job_id, doc)?
+
+            let reloaded2 = BackupStore.open(state_path)?
+            let dedup = reloaded2.enqueue_file("-1001", dup_path)?
+            assert dedup == .Deduplicated {
+                existing_job_id: job_id
+                telegram_message_id: 777
+            }
+        }
+    }
+}
+
+test "verify_file_unchanged detects modified and deleted files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-chg-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let path = td.join("data.bin")?
+        std.sys.Fs.write(path, std.bytes.of_str("v1"))?
+        let fp = fingerprint_file(path)?
+        verify_file_unchanged(fp)?
+
+        std.sys.Fs.write(path, std.bytes.of_str("v2-longer"))?
+        let modified = try verify_file_unchanged(fp)
+        assert modified.is_err()
+        if modified is .Err(err) {
+            assert err is .FileChangedDuringUpload { .. }
+        }
+
+        std.sys.Fs.remove(path)?
+        let missing = try verify_file_unchanged(fp)
+        assert missing.is_err()
+        if missing is .Err(err) {
+            assert err is .FileNotFound { .. }
+        }
+    }
+}

@@ -1,0 +1,174 @@
+namespace tgcloud
+
+test "format_bytes renders compact binary units" {
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(512) == "512 B"
+    assert format_bytes(2_048) == "2 KiB"
+    assert format_bytes(5_242_880) == "5 MiB"
+    assert format_bytes(2_147_483_648) == "2 GiB"
+}
+
+test "init_gui_state_from_config keeps secrets redacted and out of text fields" {
+    let secret_hash = "0123456789abcdef0123456789abcdef"
+    let secret_tok = "123456:FAKE-GUI-SECRET-TOKEN"
+    let cfg = AppConfig {
+        server: ServerConfig {
+            api_id: 98765
+            api_hash: std.Redacted.new(secret_hash)
+            port: 0
+            data_dir: "/tmp/tgcloud-gui-data"
+            temp_dir: "/tmp/tgcloud-gui-temp"
+        }
+        bot_token: std.Redacted.new(secret_tok)
+        channel_id: "-100111222333"
+        state_file: "/tmp/tgcloud-gui-data/backup-jobs.json"
+    }
+    let s = init_gui_state_from_config(move cfg, true, "Bot API 10.5")
+    assert s.api_id_field.value == "98765"
+    assert s.channel_field.value == "-100111222333"
+    assert s.api_hash_field.value == ""
+    assert s.bot_token_field.value == ""
+    assert "${s.api_hash_secret}" == "<REDACTED>"
+    assert "${s.bot_token_secret}" == "<REDACTED>"
+}
+
+test "draw_gui renders A1 Cloud Drive list, grid, vault, drawers, and light theme headlessly" {
+    let cfg = AppConfig {
+        server: ServerConfig {
+            api_id: 12345
+            api_hash: std.Redacted.new("0123456789abcdef0123456789abcdef")
+            port: 0
+            data_dir: "/tmp/tgcloud-gui-data"
+            temp_dir: "/tmp/tgcloud-gui-temp"
+        }
+        bot_token: std.Redacted.new("123456:FAKE-TEST-TOKEN")
+        channel_id: "-100111222333"
+        state_file: "/tmp/tgcloud-gui-data/backup-jobs.json"
+    }
+    let s = init_gui_state_from_config(move cfg, true, "Bot API 10.5")
+    s.home_dir = "/home/demo"
+    s.current_dir = "/home/demo/Documents"
+    s.active_place_id = "documents"
+    s.now_wall_ns = 1_700_000_000_000_000_000
+    s.places = [
+        QuickPlace { id: "home", label: "Home", path: "/home/demo", is_vault: false },
+        QuickPlace { id: "documents", label: "Documents", path: "/home/demo/Documents", is_vault: false },
+        QuickPlace { id: "vault", label: "Telegram Vault", path: "", is_vault: true },
+    ]
+    s.entries = [
+        BrowserEntry { path: "/home/demo/Documents/Work", name: "Work", is_dir: true, category: .Dir, size: 0, modified_ns: 1_699_999_000_000_000_000, hidden: false, sync_badge: .FolderSynced { count: 2 } },
+        BrowserEntry { path: "/home/demo/Documents/report.pdf", name: "report.pdf", is_dir: false, category: .Pdf, size: 4096, modified_ns: 1_699_996_000_000_000_000, hidden: false, sync_badge: .Synced { msg_id: 42 } },
+        BrowserEntry { path: "/home/demo/Documents/photo.png", name: "photo.png", is_dir: false, category: .Image, size: 204800, modified_ns: 1_699_900_000_000_000_000, hidden: false, sync_badge: .Changed },
+        BrowserEntry { path: "/home/demo/Documents/notes.md", name: "notes.md", is_dir: false, category: .Document, size: 1024, modified_ns: 1_699_800_000_000_000_000, hidden: false, sync_badge: .Local },
+        BrowserEntry { path: "/home/demo/Documents/app.blood", name: "app.blood", is_dir: false, category: .Code, size: 8192, modified_ns: 1_699_700_000_000_000_000, hidden: false, sync_badge: .Queued },
+    ]
+    s.jobs.push(BackupJob {
+        id: "job-1"
+        chat_id: "-100111222333"
+        source_path: "/home/demo/Documents/report.pdf"
+        file_name: "report.pdf"
+        file_size: 4096
+        modified_ns: 0
+        inode: 1
+        inode_hi: 0
+        dev: 1
+        sha256_hex: "abc"
+        status: .Completed
+        attempt_count: 1
+        next_retry_at_ns: 0
+        last_error: .None
+        telegram_message_id: .Some(42)
+        telegram_file_id: .Some("fid1")
+        telegram_file_unique_id: .Some("fuid1")
+        updated_at_ns: 0
+    })
+    s.jobs.push(BackupJob {
+        id: "job-2"
+        chat_id: "-100111222333"
+        source_path: "/home/demo/Documents/missing.bin"
+        file_name: "missing.bin"
+        file_size: 128
+        modified_ns: 0
+        inode: 2
+        inode_hi: 0
+        dev: 1
+        sha256_hex: "def"
+        status: .Failed
+        attempt_count: 1
+        next_retry_at_ns: 0
+        last_error: .Some("file not found")
+        telegram_message_id: .None
+        telegram_file_id: .None
+        telegram_file_unique_id: .None
+        updated_at_ns: 0
+    })
+    s.summary = JobSummary { completed: 1, failed: 1 }
+
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<GuiMsg>(512, 1160.0, 740.0)
+    scene.prefer(.Instant)
+
+    provide { ui.WindowHost } {
+        // List view (Dark)
+        s.view_mode = .List
+        let _ = scene.step_host_with(s, mut win, draw_gui)
+
+        // Grid view with selection action bar
+        s.view_mode = .Grid
+        s.selected_paths = ["/home/demo/Documents/photo.png", "/home/demo/Documents/Work"]
+        let _ = scene.step_host_with(s, mut win, draw_gui)
+
+        // Telegram Vault view
+        s.selected_paths = []
+        s.in_vault_view = true
+        s.active_place_id = "vault"
+        s.view_mode = .List
+        let _ = scene.step_host_with(s, mut win, draw_gui)
+
+        // Transfers drawer open
+        s.in_vault_view = false
+        s.active_place_id = "documents"
+        s.transfers_open = true
+        let _ = scene.step_host_with(s, mut win, draw_gui)
+
+        // Settings drawer open
+        s.transfers_open = false
+        s.settings_open = true
+        let _ = scene.step_host_with(s, mut win, draw_gui)
+
+        // Light theme
+        s.settings_open = false
+        s.dark_mode = false
+        let _ = scene.step_host_with(s, mut win, draw_gui)
+    }
+    assert s.jobs.len() == 2
+}
+
+test "absorb_pending_secrets and build_config_from_gui capture un-saved token fields" {
+    let cfg = AppConfig {
+        server: ServerConfig {
+            api_id: 12345
+            api_hash: std.Redacted.new("0123456789abcdef0123456789abcdef")
+            port: 0
+            data_dir: "/tmp/tgcloud-gui-data"
+            temp_dir: "/tmp/tgcloud-gui-temp"
+        }
+        bot_token: std.Redacted.new("")
+        channel_id: "-100111222333"
+        state_file: "/tmp/tgcloud-gui-data/backup-jobs.json"
+    }
+    let s = init_gui_state_from_config(move cfg, true, "Bot API 10.5")
+    s.bot_token_field.set("123456:FAKE-TYPED-NOT-YET-SAVED")
+
+    let built = build_config_from_gui(s)?
+    assert built.bot_token.expose() == "123456:FAKE-TYPED-NOT-YET-SAVED"
+
+    absorb_pending_secrets(mut s)
+    assert s.bot_token_field.value == ""
+    assert s.bot_token_secret.expose() == "123456:FAKE-TYPED-NOT-YET-SAVED"
+    assert "${s.bot_token_secret}" == "<REDACTED>"
+
+    let msg = format_config_error(ConfigError.MissingCredential { field: "bot_token", message: "raw" })
+    assert msg.contains("Settings")
+    assert !msg.contains("MissingCredential")
+}
