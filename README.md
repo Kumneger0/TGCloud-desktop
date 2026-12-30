@@ -12,8 +12,6 @@
 
 ## Screenshots
 
-> Captured with synthetic demo data (`tgcloud screenshot-demo`) — no real files, paths, or credentials.
-
 ### Dark Mode · Cloud Drive File Browser
 ![TGCloud Dark Mode File Browser](docs/screenshots/tgcloud-dark.png)
 
@@ -27,7 +25,8 @@
 - **A1 · Cloud Drive file browser** (`browser.blood`, `gui.blood`):
   - Quick Places sidebar (`Home`, `Desktop`, `Documents`, `Downloads`, `Pictures`, `Videos`, and `Telegram Vault`).
   - Clickable breadcrumbs, live search filter, folders-first sorting (`Name`, `Size`, `Modified`), hidden-file toggle, and `List` / `Grid` views.
-  - Inline Telegram sync badges (`Synced #msg`, `Changed`, `Queued`, `Retry`, `Failed`, `N synced`, `Local`).
+  - Inline Telegram sync badges (`Synced #msg`, `Cloud Only #msg` when deleted locally, `Changed`, `Queued`, `Retry`, `Failed`, `N synced`, `Local`).
+  - One-click **Restore to Original** or **Restore to Folder…** with SHA-256 verification and non-overwriting filenames.
   - Multi-select files and folders (recursive expansion skipping symlinks) with a bottom **Back Up to Telegram** bar and dark/light theme switch.
 - **In-app image preview & chunked video/audio streaming** (`tdjson.blood`, `stream.blood`, `preview.blood`):
   - Pure-Blood C-ABI binding to pinned `libtdjson.so.1.8.71`.
@@ -95,13 +94,6 @@ tools/run-tgcloud.sh
 sudo cp -a vendor/tdlib/linux-x86_64/lib/libtdjson.so* /usr/local/lib/ && sudo ldconfig
 ```
 
-### Regenerating README Screenshots
-
-```sh
-tools/run-tgcloud.sh screenshot-demo docs/screenshots/tgcloud-dark.png
-tools/run-tgcloud.sh screenshot-demo docs/screenshots/tgcloud-light.png --light --grid
-```
-
 ---
 
 ## CLI Usage
@@ -112,21 +104,9 @@ tools/run-tgcloud.sh status          # Check Local Bot API binary & job queue su
 tools/run-tgcloud.sh verify          # Start server, verify bot & channel, stop cleanly
 tools/run-tgcloud.sh backup <file>…  # Enqueue and upload files via Local Bot API
 tools/run-tgcloud.sh jobs            # List backup jobs & Telegram message IDs
+tools/run-tgcloud.sh restore <job_id> [--to <dir>] # Restore a backed-up file (SHA-256 verified)
 tools/run-tgcloud.sh stream <job_id> # Stream a backed-up video/audio into mpv
 tools/run-tgcloud.sh --help          # Show full help
 ```
 
 Configure `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TGCLOUD_BOT_TOKEN`, and `TGCLOUD_CHANNEL_ID` via the **Settings** drawer (`~/.config/tgcloud/config.toml`, mode `0600`), environment variables, or `.env`. Never commit real credentials. See [docs/local-bot-api.md](docs/local-bot-api.md) for architecture and upgrade notes.
-
----
-
-## Automated SemVer Releases (GitHub Actions)
-
-Commits stay on `main` without automatically releasing. When you're ready to ship, go to **Actions → Release → Run workflow** and click **Run workflow** (default `bump: auto`):
-
-- **Pre-1.0 (`0.x`) mode (default):**
-  - First release → `v0.1.0`
-  - `feat!:`, `BREAKING CHANGE:`, or `feat:` → **minor** (`0.1.0` → `0.2.0`)
-  - `fix:` / other commits → **patch** (`0.1.0` → `0.1.1`)
-  - Stays on `0.x` until you explicitly check `promote_v1` to release `v1.0.0`.
-- Builds, tests, packages `.tar.gz`, `.deb`, `AppImage`, and `SHA256SUMS.txt`, smoke-tests the standalone binary, tags the commit, and publishes the GitHub Release with grouped changelog notes.
