@@ -23,7 +23,7 @@ struct WebPlaceJson {
     is_vault: bool
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 struct WebSummaryJson {
     queued: u64
     running: u64
@@ -170,7 +170,7 @@ struct WebSettingsJson {
     default_temp_dir: str
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 struct WebCacheClearResp {
     freed: u64
     cache_bytes: u64
@@ -638,7 +638,7 @@ priv fn thumb_response(move bytes: Vec<u8>) -> http.Response {
         .with_header("Cache-Control", "private, max-age=86400")
 }
 
-priv fn handle_web_thumb(req: http.Request, home_dir: str, temp_dir: str, state_file: str) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn handle_web_thumb(req: http.Request, home_dir: str, temp_dir: str, state_file: str) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let path_opt = parse_query_param(req.query(), "path")
     let .Some(path) = path_opt else { return security_headers(json_err(400, "Missing path parameter")) }
     let jobs = load_jobs_vec(state_file)
@@ -697,7 +697,9 @@ priv fn handle_web_thumb(req: http.Request, home_dir: str, temp_dir: str, state_
         let tmp_path = "$cache_path.tmp-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
         if (try std.sys.Fs.write(tmp_path, bytes)).is_ok() {
             if (try std.sys.Fs.rename(tmp_path, cache_path)).is_err() {
-                let _ = try std.sys.Fs.remove(tmp_path)
+                std.sys.Fs.remove(tmp_path) catch {
+                    std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("failed to remove temp thumbnail '$tmp_path': $kind")
+                }
             }
         }
     }
@@ -782,7 +784,7 @@ priv fn build_watch_json(data_dir: str) -> WebWatchJson needs { std.sys.Fs, std.
 priv fn handle_web_request(
     st_shared: std.sync.Shared<std.sync.Mutex<WebState>>,
     mut req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
     if http.unmatched_response(req) is .Some(ans) {
         return security_headers(ans)
     }
@@ -987,11 +989,55 @@ priv fn handle_web_request(
                 return security_headers(json_err(400, "No local files selected to back up."))
             }
             let queued: u64 = 0
+            let last_enqueue_err: Option<str> = .None
             for fp in expanded {
                 let _ = store.enqueue_file(cfg.channel_id, fp) catch {
-                    _ => continue
+                    StateError.Io { message } | StateError.CorruptState { message } => {
+                        last_enqueue_err = .Some(message)
+                        continue
+                    }
+                    StateError.JobNotFound { job_id } => {
+                        last_enqueue_err = .Some("job not found: $job_id")
+                        continue
+                    }
+                    BotApiError.FileNotFound { path: miss } => {
+                        last_enqueue_err = .Some("file not found: $miss")
+                        continue
+                    }
+                    BotApiError.FileTooLarge { path: big, size, max_size } => {
+                        last_enqueue_err = .Some("file too large: $big ($size > $max_size bytes)")
+                        continue
+                    }
+                    BotApiError.FileChangedDuringUpload { path: chg } => {
+                        last_enqueue_err = .Some("file changed while reading: $chg")
+                        continue
+                    }
+                    BotApiError.BadRequest { description } => {
+                        last_enqueue_err = .Some(description)
+                        continue
+                    }
+                    BotApiError.Io { message } => {
+                        last_enqueue_err = .Some(message)
+                        continue
+                    }
+                    BotApiError.DisallowedEndpoint { message } => {
+                        last_enqueue_err = .Some(message)
+                        continue
+                    }
+                    BotApiError.Unauthorized { description } | BotApiError.Forbidden { description } | BotApiError.NotFound { description } | BotApiError.ServerError { description, .. } | BotApiError.HttpStatus { description, .. } | BotApiError.RateLimited { description, .. } => {
+                        last_enqueue_err = .Some(description)
+                        continue
+                    }
+                    BotApiError.ConnectionFailed { detail } | BotApiError.Timeout { detail } | BotApiError.InvalidResponse { detail } | BotApiError.ServerExited { detail } => {
+                        last_enqueue_err = .Some(detail)
+                        continue
+                    }
                 }
                 queued += 1
+            }
+            if queued == 0 {
+                let msg = last_enqueue_err ?? "Failed to queue selected files."
+                return security_headers(json_err(500, msg))
             }
             let pid = match spawn_self_detached(["backup", "--pending"]) {
                 .Ok(p) => p
@@ -1024,11 +1070,13 @@ priv fn handle_web_request(
             for p in body.paths {
                 let .Some(job) = find_completed_job_with_id(jobs.view_of(), p) else { continue }
                 let .Some(remote_id) = job.telegram_file_id else { continue }
-                let tdir = match fixed_dir {
-                    .Some(d) => d.clone()
-                    .None => parent_dir_of(job.source_path) ?? home_dir.clone()
+                let dest = if fixed_dir is .Some(d) {
+                    resolve_unique_restore_destination(d, job.file_name, mut reserved)
+                } else if parent_dir_of(job.source_path) is .Some(pd) {
+                    resolve_unique_restore_destination(pd, job.file_name, mut reserved)
+                } else {
+                    resolve_unique_restore_destination(home_dir, job.file_name, mut reserved)
                 }
-                let dest = resolve_unique_restore_destination(tdir, job.file_name, mut reserved)
                 items.push(RestoreItem {
                     file_id: remote_id
                     dest_path: dest
@@ -1039,7 +1087,9 @@ priv fn handle_web_request(
             if items.len() == 0 {
                 return security_headers(json_err(400, "No restorable backed-up files selected."))
             }
-            let _ = try std.sys.Fs.make_dir_all(td)
+            std.sys.Fs.make_dir_all(td) catch {
+                std.sys.IoError { kind, .. } => return security_headers(json_err(500, "Failed to create temp directory: $kind"))
+            }
             let stamp = "${std.sys.Process.pid()}-${std.sys.Clock.now()}"
             let manifest_path = std.path.join(td, "web-restore-$stamp.json")
             let report_path = std.path.join(td, "web-restore-report-$stamp.json")
@@ -1319,7 +1369,7 @@ priv fn handle_web_request(
 }
 
 /// Blood `http.App` layer exposing TGCloud's loopback Web UI and JSON API.
-pub layer WebApp(st_shared: std.sync.Shared<std.sync.Mutex<WebState>>): http.App needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+pub layer WebApp(st_shared: std.sync.Shared<std.sync.Mutex<WebState>>): http.App needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
         b.add(.Get, "/api/ping", 1)?
@@ -1419,7 +1469,7 @@ pub struct WebServerHandle {
 pub fn prepare_web_ui(
     port: u16,
     open_browser: bool,
-) -> Result<WebServerHandle, u8> needs { std.sys.Net, std.sys.Signals, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+) -> Result<WebServerHandle, u8> needs { std.sys.Net, std.sys.Signals, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Stdio } {
     let rand_bytes = std.sys.Random.bytes(16) catch {
         std.os.Errno { code } => {
             std.sys.Stdio.eprintln("failed to generate session token (errno=$code)")
@@ -1511,7 +1561,9 @@ pub fn finish_web_ui(
     }
     terminate_pid_quiet(stream_pid)
     std.sync.Shared.release_mutex(move st_tick)
-    let _ = try std.sys.SignalWatcher.close(move signals)
+    std.sys.SignalWatcher.close(move signals) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("failed to close signal watcher: $kind")
+    }
     std.sys.Net.close_quiet(move listener)
     match srv_res {
         .Ok(()) => 0
