@@ -189,3 +189,14 @@ test "is_unsafe_temp_dir and ServerConfig reject root, tmp, home, and empty cach
     }
     assert (try bad_temp.validate()).is_err()
 }
+
+test "local_file_uri and is_unsafe_temp_dir handle macOS and Windows paths" {
+    assert local_file_uri("C:\\Users\\alice\\my doc.pdf")? == "file:///C:/Users/alice/my%20doc.pdf"
+    assert local_file_uri("D:/Backups/clip#1.mp4")? == "file:///D:/Backups/clip%231.mp4"
+    assert is_unsafe_temp_dir("C:\\", "")
+    assert is_unsafe_temp_dir("C:\\Windows", "")
+    assert is_unsafe_temp_dir("C:\\Users", "")
+    assert is_unsafe_temp_dir("/System", "")
+    assert is_unsafe_temp_dir("/Library", "")
+    assert !is_unsafe_temp_dir("C:\\Users\\alice\\AppData\\Local\\TGCloud\\Cache", "C:\\Users\\alice")
+}

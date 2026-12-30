@@ -126,6 +126,28 @@ pub struct AppConfig {
     pub request_timeout_ms: u64 = 120_000
 }
 
+/// Returns `true` when `path` starts with a Windows drive prefix like `C:\` or `C:/`.
+pub fn is_windows_drive_abs(path: str) -> bool {
+    if path.len() < 3 {
+        return false
+    }
+    let b0 = path.byte(0)
+    let is_alpha = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+    let b2 = path.byte(2)
+    is_alpha && path.byte(1) == ':' && (b2 == '/' || b2 == '\\')
+}
+
+/// Returns the user's home directory across Linux, macOS, and Windows.
+pub fn default_home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return home
+    }
+    if std.sys.Env.var_non_empty("USERPROFILE") is .Some(profile) {
+        return profile
+    }
+    if std.os.target() is .Windows { "C:\\" } else { "/" }
+}
+
 /// Returns `true` if `path` is empty, a system root directory, or matches `home_dir`.
 /// Prevents destructive cleanup operations from ever targeting user or system roots.
 pub fn is_unsafe_temp_dir(path: str, home_dir: str) -> bool {
@@ -135,8 +157,23 @@ pub fn is_unsafe_temp_dir(path: str, home_dir: str) -> bool {
     }
     let norm = std.path.normalize(trimmed)
     match norm {
-        "" | "/" | "/home" | "/root" | "/tmp" | "/var" | "/var/tmp" | "/usr" | "/etc" | "/opt" => return true
+        "" | "/" | "/home" | "/root" | "/tmp" | "/var" | "/var/tmp" | "/usr" | "/etc" | "/opt" |
+        "/System" | "/Library" | "/Applications" | "/private/tmp" => return true
         _ => ()
+    }
+    let lower = ascii_lower_str(norm).replace("\\", "/")
+    if lower.len() == 2 && lower.byte(1) == ':' {
+        return true
+    }
+    if lower.len() == 3 && lower.byte(1) == ':' && lower.byte(2) == '/' {
+        return true
+    }
+    if lower.len() >= 3 && lower.byte(1) == ':' && lower.byte(2) == '/' {
+        let tail = lower[3..]
+        match tail {
+            "windows" | "users" | "program files" | "program files (x86)" | "programdata" => return true
+            _ => ()
+        }
     }
     let h = home_dir.trim()
     if !h.is_empty() && norm == std.path.normalize(h) {
@@ -297,26 +334,34 @@ priv fn is_unreserved_uri_byte(b: u8) -> bool {
         b == '-' || b == '.' || b == '_' || b == '~'
 }
 
-/// Builds a `file:///...` URI matching `telegram-bot-api`'s `get_local_file_path`.
-/// Requires an absolute POSIX path with no NUL bytes.
+/// Builds a `file:///...` URI matching `telegram-bot-api`'s `get_local_file_path`
+/// on both POSIX (`/a/b` → `file:///a/b`) and Windows (`C:\a\b` → `file:///C:/a/b`).
+/// Requires an absolute path with no NUL bytes.
 pub fn local_file_uri(abs_path: str) -> str fails { ConfigError } {
-    if abs_path.is_empty() || abs_path.byte(0) != '/' {
+    let is_posix = !abs_path.is_empty() && abs_path.byte(0) == '/'
+    let is_win = is_windows_drive_abs(abs_path)
+    if !is_posix && !is_win {
         fail ConfigError.InvalidValue {
             field: "file_path"
-            message: "local file URI requires an absolute POSIX path starting with '/'"
+            message: "local file URI requires an absolute path (starting with '/' or a Windows drive letter)"
         }
     }
     let out = std.bytes.Bytes.with_capacity(abs_path.len() + 16)
-    out.push_str("file://")
+    if is_win {
+        out.push_str("file:///")
+    } else {
+        out.push_str("file://")
+    }
     for i in 0..abs_path.len() {
-        let b = abs_path.byte(i)
-        if b == 0 {
+        let raw_b = abs_path.byte(i)
+        if raw_b == 0 {
             fail ConfigError.InvalidValue {
                 field: "file_path"
                 message: "file path must not contain NUL bytes"
             }
         }
-        if b == '/' || is_unreserved_uri_byte(b) {
+        let b: u8 = if is_win && raw_b == '\\' { '/' } else { raw_b }
+        if b == '/' || (is_win && i == 1 && b == ':') || is_unreserved_uri_byte(b) {
             out.push_byte(b)
         } else {
             out.push_byte('%')
@@ -333,6 +378,25 @@ pub fn local_file_uri(abs_path: str) -> str fails { ConfigError } {
 }
 
 priv fn default_data_root() -> str needs { std.sys.Env } {
+    match std.os.target() {
+        .MacOs => {
+            if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+                return std.path.join(home, "Library/Application Support/TGCloud")
+            }
+        }
+        .Windows => {
+            if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(local) {
+                return std.path.join(local, "TGCloud")
+            }
+            if std.sys.Env.var_non_empty("APPDATA") is .Some(roaming) {
+                return std.path.join(roaming, "TGCloud")
+            }
+            if std.sys.Env.var_non_empty("USERPROFILE") is .Some(profile) {
+                return std.path.join(profile, "AppData\\Local\\TGCloud")
+            }
+        }
+        _ => ()
+    }
     if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(xdg) {
         return std.path.join(xdg, "tgcloud")
     }
@@ -343,6 +407,22 @@ priv fn default_data_root() -> str needs { std.sys.Env } {
 }
 
 priv fn default_temp_root() -> str needs { std.sys.Env } {
+    match std.os.target() {
+        .MacOs => {
+            if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+                return std.path.join(home, "Library/Caches/TGCloud")
+            }
+        }
+        .Windows => {
+            if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(local) {
+                return std.path.join(local, "TGCloud\\Cache")
+            }
+            if std.sys.Env.var_non_empty("TEMP") is .Some(tmp) {
+                return std.path.join(tmp, "tgcloud-cache")
+            }
+        }
+        _ => ()
+    }
     if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(cache) {
         return std.path.join(cache, "tgcloud")
     }
@@ -408,9 +488,24 @@ priv fn snap_str_or(snap: config.Snapshot, key: str, move fallback: str) -> str 
     fallback
 }
 
-/// Default per-user configuration file path (`$XDG_CONFIG_HOME/tgcloud/config.toml`
-/// or `$HOME/.config/tgcloud/config.toml`).
+/// Default per-user configuration file path across Linux, macOS, and Windows.
 pub fn default_config_path() -> str needs { std.sys.Env } {
+    match std.os.target() {
+        .MacOs => {
+            if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+                return std.path.join(home, "Library/Application Support/TGCloud/config.toml")
+            }
+        }
+        .Windows => {
+            if std.sys.Env.var_non_empty("APPDATA") is .Some(roaming) {
+                return std.path.join(roaming, "TGCloud\\config.toml")
+            }
+            if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(local) {
+                return std.path.join(local, "TGCloud\\config.toml")
+            }
+        }
+        _ => ()
+    }
     if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
         return std.path.join(xdg, "tgcloud/config.toml")
     }

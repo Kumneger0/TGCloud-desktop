@@ -29,6 +29,8 @@ root="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 case "$(uname -sm)" in
   "Linux x86_64")  arch=linux-x86_64 ;;
   "Linux aarch64") arch=linux-arm64 ;;
+  "Darwin arm64")  arch=macos-arm64 ;;
+  "Darwin x86_64") arch=macos-x86_64 ;;
   *) echo "unsupported host: $(uname -sm)" >&2; exit 1 ;;
 esac
 work="$root/.build/telegram-bot-api"
@@ -60,16 +62,31 @@ if [ -z "$gperf_bin" ]; then
   exit 1
 fi
 
+cmake_extra=()
+if [ "$(uname -s)" = "Darwin" ]; then
+  if [ -z "${OPENSSL_ROOT_DIR:-}" ] && command -v brew >/dev/null 2>&1; then
+    OPENSSL_ROOT_DIR="$(brew --prefix openssl@3 2>/dev/null || true)"
+  fi
+  if [ -n "${OPENSSL_ROOT_DIR:-}" ]; then
+    cmake_extra+=("-DOPENSSL_ROOT_DIR=$OPENSSL_ROOT_DIR")
+  fi
+fi
+
 cmake -S "$work/src" -B "$work/build" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER="${CC:-clang}" -DCMAKE_CXX_COMPILER="${CXX:-clang++}" \
   -DGPERF_EXECUTABLE="$gperf_bin" \
-  -DCMAKE_INSTALL_PREFIX="$dest"
+  -DCMAKE_INSTALL_PREFIX="$dest" \
+  "${cmake_extra[@]}"
 cmake --build "$work/build" --target telegram-bot-api -j "$jobs"
 install -m 0755 "$work/build/telegram-bot-api" "$dest/bin/telegram-bot-api"
 
 ver="$("$dest/bin/telegram-bot-api" --version 2>&1 | head -1 || true)"
-sha="$(sha256sum "$dest/bin/telegram-bot-api" | cut -d' ' -f1)"
+if command -v sha256sum >/dev/null 2>&1; then
+  sha="$(sha256sum "$dest/bin/telegram-bot-api" | cut -d' ' -f1)"
+else
+  sha="$(shasum -a 256 "$dest/bin/telegram-bot-api" | cut -d' ' -f1)"
+fi
 cat > "$dest/BUILDINFO" <<EOF
 telegram_bot_api_commit=$TBA_COMMIT
 td_commit=$TD_COMMIT

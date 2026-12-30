@@ -682,6 +682,203 @@ pub fn restore_telegram_file(
     dest_path.clone()
 }
 
+/// One file to download, SHA-256-verify, and atomically move into place during a batch restore.
+@derive(Eq, Show, std.Json)
+pub struct RestoreItem {
+    pub file_id: str
+    pub dest_path: str
+    pub sha256_hex: str
+    pub file_name: str
+}
+
+/// JSON manifest written to a temporary file when invoking `<self_exe> restore-batch`.
+@derive(Eq, Show, std.Json)
+pub struct RestoreManifest {
+    pub items: Vec<RestoreItem>
+}
+
+/// Summary report returned by a batch restore operation.
+@derive(Eq, Show, std.Json)
+pub struct RestoreBatchReport {
+    pub restored: u64 = 0
+    pub failed: u64 = 0
+    pub last_error: Option<str> = .None
+}
+
+priv fn path_in_list(list: [str], needle: str) -> bool {
+    for item in list {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes a non-overwriting destination path inside `target_dir` that avoids both
+/// existing files on disk and paths already reserved earlier in the same restore batch.
+pub fn resolve_unique_restore_destination(
+    target_dir: str,
+    file_name: str,
+    mut reserved: Vec<str>,
+) -> str needs { std.sys.Fs } {
+    let direct = std.path.join(target_dir, file_name)
+    let exists_disk = (try std.sys.Fs.exists(direct)).ok() ?? false
+    if !exists_disk && !path_in_list(reserved.view_of(), direct) {
+        reserved.push(direct.clone())
+        return direct
+    }
+    let (stem, ext) = split_stem_ext(file_name)
+    for n in 1..1000 {
+        let candidate_name = if n == 1 {
+            if ext.is_empty() { "$stem (restored)" } else { "$stem (restored).$ext" }
+        } else {
+            if ext.is_empty() { "$stem (restored $n)" } else { "$stem (restored $n).$ext" }
+        }
+        let candidate = std.path.join(target_dir, candidate_name)
+        let taken_disk = (try std.sys.Fs.exists(candidate)).ok() ?? false
+        if !taken_disk && !path_in_list(reserved.view_of(), candidate) {
+            reserved.push(candidate.clone())
+            return candidate
+        }
+    }
+    reserved.push(direct.clone())
+    direct
+}
+
+/// Restores multiple backed-up Telegram Vault files in a **single** TDLib session,
+/// copying each via `Fs.copy_file`, verifying SHA-256, and renaming atomically.
+/// Per-file errors are recorded in `RestoreBatchReport` without aborting the batch.
+pub fn restore_telegram_files_batch(
+    cfg: AppConfig,
+    items: [RestoreItem],
+) -> RestoreBatchReport needs { TdJson, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { TdError } {
+    let report = RestoreBatchReport {}
+    if items.len == 0 {
+        return report
+    }
+    let pid = std.sys.Process.pid()
+    let work_dir = std.path.join(cfg.server.temp_dir, "td-restore-batch-$pid-${std.sys.Clock.now()}")
+    let db_dir = std.path.join(work_dir, "db")
+    let files_dir = std.path.join(work_dir, "files")
+    defer cleanup_temp_tree(work_dir)
+
+    let client = TdStreamClient.open(
+        cfg.server.api_id,
+        cfg.server.api_hash,
+        cfg.bot_token,
+        db_dir,
+        files_dir,
+        25_000,
+    )?
+    defer client.close()
+
+    for i in 0..items.len {
+        let item = items[i]
+        let one_res: Result<(), TdError> = try {
+            let resolved = client.resolve_remote_file(item.file_id, 25_000)?
+            let dl = client.download_range(resolved.id, 0, 0, 300_000)?
+            if dl.local_path.is_empty() {
+                fail TdError.Io { message: "TDLib completed download without returning a local path" }
+            }
+            if parent_dir_of(item.dest_path) is .Some(parent) {
+                std.sys.Fs.make_dir_all(parent) catch {
+                    std.sys.IoError { kind, .. } => fail TdError.Io {
+                        message: "failed to create restore directory '$parent': $kind"
+                    }
+                }
+            }
+            let tmp_path = "${item.dest_path}.tgcloud-restore-$pid-$i.tmp"
+            let _ = std.sys.Fs.copy_file(dl.local_path, tmp_path) catch {
+                std.sys.IoError { kind, .. } => fail TdError.Io {
+                    message: "failed to copy restored file '${item.file_name}': $kind"
+                }
+            }
+            if !item.sha256_hex.trim().is_empty() {
+                let fp = fingerprint_file(tmp_path) catch {
+                    err => {
+                        let _ = try std.sys.Fs.remove_tree(tmp_path)
+                        fail TdError.Io { message: "failed to verify '${item.file_name}': $err" }
+                    }
+                }
+                if fp.sha256_hex != item.sha256_hex.trim() {
+                    let _ = try std.sys.Fs.remove_tree(tmp_path)
+                    fail TdError.Io { message: "SHA-256 mismatch for '${item.file_name}'" }
+                }
+            }
+            std.sys.Fs.rename(tmp_path, item.dest_path) catch {
+                std.sys.IoError { kind, .. } => {
+                    let _ = try std.sys.Fs.remove_tree(tmp_path)
+                    fail TdError.Io { message: "failed to finalize '${item.dest_path}': $kind" }
+                }
+            }
+        }
+        match one_res {
+            .Ok(()) => report.restored += 1
+            .Err(err) => {
+                report.failed += 1
+                report.last_error = .Some("${item.file_name}: $err")
+            }
+        }
+    }
+    report
+}
+
+/// Runs `<self_exe> restore-batch --manifest <path>` with env-only credentials
+/// so multiple files restore inside a single authenticated TDLib session.
+pub fn run_restore_batch_helper(
+    cfg: AppConfig,
+    items: [RestoreItem],
+) -> Result<RestoreBatchReport, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if items.len == 0 {
+        return .Ok(RestoreBatchReport {})
+    }
+    std.sys.Fs.make_dir_all(cfg.server.temp_dir) catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to create temp dir: $kind")
+    }
+    let manifest_path = std.path.join(
+        cfg.server.temp_dir,
+        "restore-manifest-${std.sys.Process.pid()}-${std.sys.Clock.now()}.json",
+    )
+    let owned_items: Vec<RestoreItem> = []
+    for it in items {
+        owned_items.push(it.clone())
+    }
+    let manifest = RestoreManifest { items: owned_items }
+    let encoded = std.json.encode(manifest)
+    std.sys.Fs.write(manifest_path, std.bytes.of_str(encoded)) catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to write restore manifest: $kind")
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(manifest_path) }
+
+    let self_exe = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to locate tgcloud executable: $kind")
+    }
+    let env_entries = build_tgcloud_child_env(cfg)
+    let cmd = std.sys.Command {
+        program: self_exe
+        args: ["restore-batch", "--manifest", manifest_path.clone()]
+        cwd: ""
+        env: .Some(move env_entries)
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 600_000_000_000
+        raw_win_args: .None
+    }
+    let secrets: Vec<str> = [cfg.server.api_hash.expose().to_owned(), cfg.bot_token.expose().to_owned()]
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            return .Err(redact_secrets(output.stderr.trim(), secrets.view_of()))
+        }
+        std.sys.IoError { kind, .. } => {
+            return .Err("failed to run restore-batch helper: $kind")
+        }
+    }
+    let report = std.json.decode<RestoreBatchReport>(out.stdout.trim()) catch {
+        std.json.Bad { .. } => return .Err("invalid batch restore response")
+    }
+    .Ok(report)
+}
+
 /// Runs `<self_exe> restore-file` with env-only credentials and SHA-256 checking.
 pub fn run_restore_helper(
     cfg: AppConfig,

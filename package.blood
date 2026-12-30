@@ -32,5 +32,16 @@ Package {
                 "-Wl,-rpath,/usr/local/lib",
             ]
         }
+        macos: Link {
+            libs: ["tdjson"]
+            lib_dirs: ["vendor/tdlib/macos-arm64/lib"]
+            ld_flags: [
+                "-Wl,-rpath,/usr/local/lib",
+            ]
+        }
+        windows: Link {
+            libs: ["tdjson"]
+            lib_dirs: ["vendor/tdlib/windows-x86_64/lib"]
+        }
     }
 }

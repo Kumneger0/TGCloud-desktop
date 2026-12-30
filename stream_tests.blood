@@ -76,3 +76,36 @@ test "resolve_restore_destination avoids overwriting existing files" {
         assert no_ext_2 == std.path.join(dir, "README (restored)")
     }
 }
+
+test "resolve_unique_restore_destination avoids collisions within a batch and round-trips manifest JSON" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-restore-batch-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let dir = td.path()
+        let reserved: Vec<str> = []
+        let p1 = resolve_unique_restore_destination(dir, "notes.txt", mut reserved)
+        let p2 = resolve_unique_restore_destination(dir, "notes.txt", mut reserved)
+        let p3 = resolve_unique_restore_destination(dir, "notes.txt", mut reserved)
+        assert p1 == std.path.join(dir, "notes.txt")
+        assert p2 == std.path.join(dir, "notes (restored).txt")
+        assert p3 == std.path.join(dir, "notes (restored 2).txt")
+
+        let manifest = RestoreManifest {
+            items: [
+                RestoreItem { file_id: "F1", dest_path: p1.clone(), sha256_hex: "abc", file_name: "notes.txt" },
+                RestoreItem { file_id: "F2", dest_path: p2.clone(), sha256_hex: "def", file_name: "notes.txt" },
+            ]
+        }
+        let encoded = std.json.encode(manifest)
+        let decoded = std.json.decode<RestoreManifest>(encoded)?
+        assert decoded.items.len() == 2
+        assert decoded.items[0].file_id == "F1"
+        assert decoded.items[1].dest_path == p2
+
+        let rep = RestoreBatchReport { restored: 2, failed: 0, last_error: .None }
+        let rep_dec = std.json.decode<RestoreBatchReport>(std.json.encode(rep))?
+        assert rep_dec.restored == 2
+        assert rep_dec.failed == 0
+    }
+}

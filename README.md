@@ -5,7 +5,7 @@
 <h1 align="center">TGCloud Desktop</h1>
 
 <p align="center">
-  A native Linux desktop backup client written in <a href="https://github.com/anomalyco/blood">Blood</a> that backs up files and folders to your private Telegram channel using Telegram's self-hosted <strong>Local Bot API server</strong> (up to 2 GB per file).
+  A native desktop backup client (Linux, macOS, Windows) written in <a href="https://github.com/anomalyco/blood">Blood</a> that backs up files and folders to your private Telegram channel using Telegram's self-hosted <strong>Local Bot API server</strong> (up to 2 GB per file).
 </p>
 
 ---
@@ -53,9 +53,11 @@ Enter these in the in-app **Settings** drawer, or set `TELEGRAM_API_ID`, `TELEGR
 
 ---
 
-## Installation (Prebuilt Linux Releases)
+## Installation
 
-Download the latest release from **GitHub Releases**, verify `SHA256SUMS.txt`, and choose a package:
+Download the latest release from **GitHub Releases**, verify `SHA256SUMS.txt`, and pick your platform:
+
+### Linux (`.deb`, `AppImage`, `.tar.gz`)
 
 ```sh
 sha256sum -c SHA256SUMS.txt
@@ -72,7 +74,18 @@ tar -xzf tgcloud-v*-linux-x86_64.tar.gz
 ./tgcloud-v*-linux-x86_64/tgcloud
 ```
 
-All packages include Telegram's Local Bot API server and required graphics libraries. Optional tools: `ffmpeg` (video thumbnails) and `zenity` (native file/folder pickers).
+Optional Linux tools: `ffmpeg` (video thumbnails) and `zenity` (native file/folder pickers).
+
+### macOS (Apple Silicon `.dmg`)
+
+1. Download `TGCloud-v*-macos-arm64.dmg` and open it.
+2. Drag **TGCloud** into **Applications**.
+3. Because builds are not yet notarized with an Apple Developer ID, on first launch go to **System Settings → Privacy & Security → Open Anyway** (or run `xattr -cr /Applications/TGCloud.app`).
+
+### Windows (`.zip`)
+
+1. Download `tgcloud-v*-windows-x86_64.zip` and extract it to a folder of your choice.
+2. Run `tgcloud.exe`.
 
 ---
 

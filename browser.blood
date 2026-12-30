@@ -222,9 +222,12 @@ pub fn format_relative_time(modified_ns: i64, now_ns: i64) -> str {
     "${years}y ago"
 }
 
-/// Returns the parent directory of an absolute POSIX path, or `.None` at root `/`.
+/// Returns the parent directory of an absolute POSIX or Windows path, or `.None` at root.
 pub fn parent_dir_of(path: str) -> Option<str> {
     if path.is_empty() || path == "/" {
+        return .None
+    }
+    if is_windows_drive_abs(path) && path.len() == 3 {
         return .None
     }
     let p = std.path.parent(path) catch {
@@ -236,12 +239,17 @@ pub fn parent_dir_of(path: str) -> Option<str> {
     .Some(p)
 }
 
+priv fn is_path_sep_byte(b: u8) -> bool {
+    b == 47u8 || b == 92u8
+}
+
 priv fn trim_trailing_slashes(path: str) -> str {
     let raw: [u8] = path
     let end = raw.len
+    let min_len: u64 = if is_windows_drive_abs(path) { 3 } else { 1 }
     let trimmed = loop (n: u64 = end) {
-        if n <= 1 { break n }
-        if raw[n - 1] != 47u8 { break n }
+        if n <= min_len { break n }
+        if !is_path_sep_byte(raw[n - 1]) { break n }
         continue(n - 1)
     }
     if trimmed == end {
@@ -251,13 +259,16 @@ priv fn trim_trailing_slashes(path: str) -> str {
 }
 
 /// Builds clickable breadcrumb segments anchored at `Home` when `dir_path` is inside `home_dir`.
+/// Handles both POSIX (`/`) and Windows (`\` / drive-letter) paths.
 pub fn build_breadcrumbs(dir_path: str, home_dir: str) -> Vec<BreadcrumbSegment> {
     let crumbs: Vec<BreadcrumbSegment> = []
     let clean_dir = trim_trailing_slashes(dir_path)
     let clean_home = trim_trailing_slashes(home_dir)
 
     let under_home = !clean_home.is_empty() && clean_home != "/" && (
-        clean_dir == clean_home || std.text.starts_with(clean_dir, "$clean_home/")
+        clean_dir == clean_home ||
+        std.text.starts_with(clean_dir, "$clean_home/") ||
+        std.text.starts_with(clean_dir, "$clean_home\\")
     )
 
     let (base_path, rel_start) = if under_home {
@@ -266,6 +277,14 @@ pub fn build_breadcrumbs(dir_path: str, home_dir: str) -> Vec<BreadcrumbSegment>
             return crumbs
         }
         (clean_home.clone(), clean_home.len() + 1)
+    } else if is_windows_drive_abs(clean_dir) {
+        let root_label = clean_dir[0..2].clone()
+        let root_path = clean_dir[0..3].clone()
+        crumbs.push(BreadcrumbSegment { label: root_label, path: root_path.clone() })
+        if clean_dir.len() <= 3 {
+            return crumbs
+        }
+        (root_path, 3u64)
     } else {
         crumbs.push(BreadcrumbSegment { label: "/", path: "/" })
         if clean_dir == "/" || clean_dir.is_empty() {
@@ -279,12 +298,12 @@ pub fn build_breadcrumbs(dir_path: str, home_dir: str) -> Vec<BreadcrumbSegment>
     let raw: [u8] = clean_dir
     let pos = rel_start
     while pos < raw.len {
-        while pos < raw.len && raw[pos] == 47u8 {
+        while pos < raw.len && is_path_sep_byte(raw[pos]) {
             pos += 1
         }
         if pos >= raw.len { break }
         let seg_start = pos
-        while pos < raw.len && raw[pos] != 47u8 {
+        while pos < raw.len && !is_path_sep_byte(raw[pos]) {
             pos += 1
         }
         let seg = std.text.from_utf8_lossy(raw[seg_start..pos])
@@ -296,9 +315,9 @@ pub fn build_breadcrumbs(dir_path: str, home_dir: str) -> Vec<BreadcrumbSegment>
     crumbs
 }
 
-/// Discovers existing standard Linux user directories plus the virtual Telegram Vault place.
+/// Discovers existing standard user directories plus the virtual Telegram Vault place.
 pub fn detect_quick_places() -> Vec<QuickPlace> needs { std.sys.Env, std.sys.Fs } {
-    let home = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let home = default_home_dir()
     let places: Vec<QuickPlace> = [
         QuickPlace { id: "home", label: "Home", path: home.clone(), is_vault: false },
     ]

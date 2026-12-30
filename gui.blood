@@ -30,6 +30,10 @@ pub enum GuiMsg {
     ExecuteRestoreOriginal
     RequestRestoreToFolder
     ExecuteRestoreToFolder(str)
+    RequestRestoreSelectedOriginal
+    ExecuteRestoreSelectedOriginal
+    RequestRestoreSelectedToFolder
+    ExecuteRestoreSelectedToFolder(str)
     RequestStreamTelegram
     ExecuteStreamTelegram
     StopActiveStream
@@ -94,7 +98,7 @@ pub struct GuiState {
     pub sort_asc: bool = true
     pub show_hidden: bool = false
     pub now_wall_ns: i64 = 0
-    pub show_banner: bool = true
+    pub show_banner: bool = false
     pub transfers_open: bool = false
     pub autobackup_open: bool = false
     pub settings_open: bool = false
@@ -127,7 +131,7 @@ pub struct GuiState {
     pub binary_ok: bool = false
     pub binary_status: str = "Checking Local Bot API binary..."
     pub server_status: str = "Idle"
-    pub status_banner: str = "Ready. Browse your files and select items to back up."
+    pub status_banner: str = ""
     pub status_tone: ui.kit.BadgeTone = .Neutral
     pub busy: bool = false
     pub verified_bot: Option<str> = .None
@@ -306,12 +310,12 @@ pub fn init_gui_state() -> GuiState needs { std.sys.Fs, std.sys.Process, std.sys
     let places = detect_quick_places()
 
     let has_env_creds = !api_id_str.is_empty() && !api_hash_raw.is_empty() && !bot_token_raw.is_empty() && !channel_id.is_empty()
-    let (banner, tone): (str, ui.kit.BadgeTone) = if !binary_ok {
-        ("Local Bot API binary not found. Run tools/build-local-bot-api.sh.", .Danger)
-    } else if has_env_creds {
-        ("Credentials loaded (secrets redacted). Select files or folders to back up.", .Accent)
+    let (show_banner, banner, tone): (bool, str, ui.kit.BadgeTone) = if !binary_ok {
+        (true, "Local Bot API binary not found. Run tools/build-local-bot-api.sh.", .Danger)
+    } else if !has_env_creds {
+        (true, "Add missing Telegram credentials in Settings to start backing up.", .Warn)
     } else {
-        ("Ready. Add missing credentials in Settings or via environment variables.", .Warn)
+        (false, "", .Neutral)
     }
 
     let s = GuiState {
@@ -319,6 +323,7 @@ pub fn init_gui_state() -> GuiState needs { std.sys.Fs, std.sys.Process, std.sys
         active_place_id: "home"
         home_dir: home_dir.clone()
         current_dir: home_dir
+        show_banner
         binary_ok
         binary_status
         status_banner: banner
@@ -342,8 +347,11 @@ pub fn init_gui_state() -> GuiState needs { std.sys.Fs, std.sys.Process, std.sys
         s.api_hash_secret = cfg.server.api_hash
         s.bot_token_secret = cfg.bot_token
         s.state_file = cfg.state_file
-        s.status_banner = "Configuration loaded (secrets redacted). Select files to back up."
-        s.status_tone = .Accent
+        if binary_ok {
+            s.show_banner = false
+            s.status_banner = ""
+            s.status_tone = .Neutral
+        }
     } else {
         let user_cfg = default_config_path()
         let partial_snap = (try config.Loader.new().with_toml_file(user_cfg, true).with_toml_file("config.toml", true).with_dotenv_file(".env", true).finish()).ok()
@@ -485,13 +493,42 @@ priv fn build_config_from_gui(s: GuiState) -> AppConfig fails { ConfigError } {
     cfg
 }
 
+priv fn escape_applescript_str(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+priv fn escape_ps_single_quoted(s: str) -> str {
+    s.replace("'", "''")
+}
+
 priv fn pick_directory_via_zenity(title: str, initial_dir: str) -> Result<Option<str>, str> needs { std.sys.Process } {
-    let args: Vec<str> = ["--file-selection", "--directory", "--title=$title"]
-    if !initial_dir.trim().is_empty() {
-        args.push("--filename=${initial_dir.trim()}/")
+    let (program, args): (str, Vec<str>) = match std.os.target() {
+        .MacOs => {
+            let prompt = escape_applescript_str(title)
+            let script = if !initial_dir.trim().is_empty() {
+                let d = escape_applescript_str(initial_dir.trim())
+                "try\nPOSIX path of (choose folder with prompt \"$prompt\" default location (POSIX file \"$d\"))\non error number -128\n\"\"\nend try"
+            } else {
+                "try\nPOSIX path of (choose folder with prompt \"$prompt\")\non error number -128\n\"\"\nend try"
+            }
+            ("osascript", ["-e", script])
+        }
+        .Windows => {
+            let desc = escape_ps_single_quoted(title)
+            let init = escape_ps_single_quoted(initial_dir.trim())
+            let script = "Add-Type -AssemblyName System.Windows.Forms; $$d = New-Object System.Windows.Forms.FolderBrowserDialog; $$d.Description = '$desc'; if ('$init' -ne '') { $$d.SelectedPath = '$init' }; if ($$d.ShowDialog() -eq 'OK') { Write-Output $$d.SelectedPath }"
+            ("powershell", ["-NoProfile", "-STA", "-Command", script])
+        }
+        _ => {
+            let a: Vec<str> = ["--file-selection", "--directory", "--title=$title"]
+            if !initial_dir.trim().is_empty() {
+                a.push("--filename=${initial_dir.trim()}/")
+            }
+            ("zenity", a)
+        }
     }
     let cmd = std.sys.Command {
-        program: "zenity"
+        program
         args: move args
         cwd: ""
         env: .None
@@ -508,7 +545,7 @@ priv fn pick_directory_via_zenity(title: str, initial_dir: str) -> Result<Option
             return .Err("Folder picker exited unexpectedly.")
         }
         std.sys.IoError { .. } => {
-            return .Err("zenity folder picker unavailable; enter a folder path manually.")
+            return .Err("Folder picker unavailable; enter a folder path manually.")
         }
     }
     let picked = out.stdout.trim()
@@ -526,8 +563,13 @@ priv fn open_folder_in_file_manager(dir_path: str) -> Result<(), str> needs { st
     std.sys.Fs.make_dir_all(trimmed) catch {
         std.sys.IoError { kind, .. } => return .Err("Failed to open folder '$trimmed': $kind")
     }
+    let opener = match std.os.target() {
+        .MacOs => "open"
+        .Windows => "explorer"
+        _ => "xdg-open"
+    }
     let cmd = std.sys.Command {
-        program: "xdg-open"
+        program: opener
         args: [trimmed.clone()]
         cwd: ""
         env: .None
@@ -552,12 +594,33 @@ priv fn open_folder_in_file_manager(dir_path: str) -> Result<(), str> needs { st
 }
 
 priv fn pick_single_file_via_zenity(title: str, start_dir: str) -> Result<Option<str>, str> needs { std.sys.Process } {
-    let args: Vec<str> = ["--file-selection", "--title=$title"]
-    if !start_dir.trim().is_empty() {
-        args.push("--filename=${start_dir.trim()}/")
+    let (program, args): (str, Vec<str>) = match std.os.target() {
+        .MacOs => {
+            let prompt = escape_applescript_str(title)
+            let script = if !start_dir.trim().is_empty() {
+                let d = escape_applescript_str(start_dir.trim())
+                "try\nPOSIX path of (choose file with prompt \"$prompt\" default location (POSIX file \"$d\"))\non error number -128\n\"\"\nend try"
+            } else {
+                "try\nPOSIX path of (choose file with prompt \"$prompt\")\non error number -128\n\"\"\nend try"
+            }
+            ("osascript", ["-e", script])
+        }
+        .Windows => {
+            let desc = escape_ps_single_quoted(title)
+            let init = escape_ps_single_quoted(start_dir.trim())
+            let script = "Add-Type -AssemblyName System.Windows.Forms; $$d = New-Object System.Windows.Forms.OpenFileDialog; $$d.Title = '$desc'; if ('$init' -ne '') { $$d.InitialDirectory = '$init' }; if ($$d.ShowDialog() -eq 'OK') { Write-Output $$d.FileName }"
+            ("powershell", ["-NoProfile", "-STA", "-Command", script])
+        }
+        _ => {
+            let a: Vec<str> = ["--file-selection", "--title=$title"]
+            if !start_dir.trim().is_empty() {
+                a.push("--filename=${start_dir.trim()}/")
+            }
+            ("zenity", a)
+        }
     }
     let cmd = std.sys.Command {
-        program: "zenity"
+        program
         args
         cwd: ""
         env: .None
@@ -574,7 +637,7 @@ priv fn pick_single_file_via_zenity(title: str, start_dir: str) -> Result<Option
             return .Err("File picker exited unexpectedly.")
         }
         std.sys.IoError { .. } => {
-            return .Err("zenity file picker unavailable.")
+            return .Err("File picker unavailable.")
         }
     }
     let chosen = out.stdout.trim()
@@ -613,9 +676,20 @@ priv fn add_gui_watch_target(mut s: GuiState, raw_path: str) needs { std.sys.Fs,
 }
 
 priv fn pick_files_via_zenity() -> Result<Vec<str>, str> needs { std.sys.Process } {
+    let (program, args): (str, Vec<str>) = match std.os.target() {
+        .MacOs => {
+            let script = "try\nset chosen to choose file with prompt \"Select files to back up to Telegram\" with multiple selections allowed\nset out to \"\"\nrepeat with f in chosen\nset out to out & POSIX path of f & linefeed\nend repeat\nreturn out\non error number -128\nreturn \"\"\nend try"
+            ("osascript", ["-e", script])
+        }
+        .Windows => {
+            let script = "Add-Type -AssemblyName System.Windows.Forms; $$d = New-Object System.Windows.Forms.OpenFileDialog; $$d.Title = 'Select files to back up to Telegram'; $$d.Multiselect = $$true; if ($$d.ShowDialog() -eq 'OK') { $$d.FileNames | ForEach-Object { Write-Output $$_ } }"
+            ("powershell", ["-NoProfile", "-STA", "-Command", script])
+        }
+        _ => ("zenity", ["--file-selection", "--multiple", "--separator=\n", "--title=Select files to back up to Telegram"])
+    }
     let cmd = std.sys.Command {
-        program: "zenity"
-        args: ["--file-selection", "--multiple", "--separator=\n", "--title=Select files to back up to Telegram"]
+        program
+        args
         cwd: ""
         env: .None
         stdout: .Capture
@@ -631,7 +705,7 @@ priv fn pick_files_via_zenity() -> Result<Vec<str>, str> needs { std.sys.Process
             return .Err("File picker exited unexpectedly; select files in the browser instead.")
         }
         std.sys.IoError { .. } => {
-            return .Err("zenity file picker unavailable; select files directly in the browser.")
+            return .Err("File picker unavailable; select files directly in the browser.")
         }
     }
     let paths: Vec<str> = []
@@ -990,6 +1064,68 @@ priv fn load_cloud_preview_in_gui(mut s: GuiState) needs { std.sys.Process, std.
     }
 }
 
+priv fn execute_batch_restore_in_gui(
+    mut s: GuiState,
+    dest_dir_opt: Option<str>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    s.busy = false
+    s.server_status = "Idle"
+    let cfg = build_config_from_gui(s) catch {
+        err => {
+            show_status(mut s, format_config_error(err), .Danger)
+            return
+        }
+    }
+    let items: Vec<RestoreItem> = []
+    let reserved: Vec<str> = []
+    let fallback_home = s.home_dir.clone()
+    let fixed_dir: Option<str> = match dest_dir_opt {
+        .Some(d) => .Some(d.clone())
+        .None => .None
+    }
+    for p in s.selected_paths {
+        let .Some(job) = find_latest_completed_job(s, p) else { continue }
+        let .Some(remote_id) = job.telegram_file_id else { continue }
+        let target_dir = match fixed_dir {
+            .Some(dir) => dir
+            .None => parent_dir_of(job.source_path) ?? fallback_home
+        }
+        let dest = resolve_unique_restore_destination(target_dir, job.file_name, mut reserved)
+        items.push(RestoreItem {
+            file_id: remote_id
+            dest_path: dest
+            sha256_hex: job.sha256_hex.clone()
+            file_name: job.file_name.clone()
+        })
+    }
+    s.selected_paths = []
+    if items.len() == 0 {
+        show_status(mut s, "No backed-up files with Telegram IDs in selection.", .Warn)
+        return
+    }
+    match run_restore_batch_helper(cfg, items.view_of()) {
+        .Ok(rep) => {
+            refresh_browser_entries(mut s)
+            if rep.failed == 0 {
+                let where_txt = match dest_dir_opt {
+                    .Some(d) => "to $d"
+                    .None => "to original folders"
+                }
+                show_status(mut s, "Restored ${rep.restored} file(s) $where_txt (SHA-256 verified).", .Ok)
+            } else if rep.restored > 0 {
+                let detail = rep.last_error ?? "see details"
+                show_status(mut s, "Restored ${rep.restored}, failed ${rep.failed}: $detail", .Warn)
+            } else {
+                let detail = rep.last_error ?? "unknown error"
+                show_status(mut s, "Batch restore failed: $detail", .Danger)
+            }
+        }
+        .Err(err) => {
+            show_status(mut s, "Batch restore failed: $err", .Danger)
+        }
+    }
+}
+
 priv fn execute_stream_in_gui(mut s: GuiState) needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
     s.busy = false
     let .Some(remote_id) = s.preview_file_id else {
@@ -1112,6 +1248,7 @@ pub fn handle_gui_msg(
         .SetVaultCategory(cat) => {
             s.vault_category = cat
             s.visible_limit = PAGE_SIZE
+            s.selected_paths = []
             refresh_browser_entries(mut s)
         }
         .LoadMoreEntries => {
@@ -1139,7 +1276,6 @@ pub fn handle_gui_msg(
             refresh_browser_entries(mut s)
         }
         .ToggleSelect(path) => {
-            if s.in_vault_view { return }
             if is_selected(s, path) {
                 remove_selected(mut s, path)
             } else {
@@ -1147,11 +1283,10 @@ pub fn handle_gui_msg(
             }
         }
         .SelectAllVisible => {
-            if s.in_vault_view { return }
-            if s.entries.len() == 0 { return }
-            let all_selected = for e in s.entries {
-                if e.sync_badge is .CloudOnly { .. } { continue }
-                if !is_selected(s, e.path) {
+            let shown = std.num.min<u64>(s.entries.len(), s.visible_limit)
+            if shown == 0 { return }
+            let all_selected = for i in 0..shown {
+                if !is_selected(s, s.entries[i].path) {
                     break false
                 }
             } else {
@@ -1161,9 +1296,8 @@ pub fn handle_gui_msg(
                 s.selected_paths = []
             } else {
                 let next: Vec<str> = []
-                for e in s.entries {
-                    if e.sync_badge is .CloudOnly { .. } { continue }
-                    next.push(e.path.clone())
+                for i in 0..shown {
+                    next.push(s.entries[i].path.clone())
                 }
                 s.selected_paths = move next
             }
@@ -1173,7 +1307,18 @@ pub fn handle_gui_msg(
         }
         .BackupSelected => {
             if s.busy || s.selected_paths.len() == 0 { return }
-            let expanded = expand_selection_to_files(s.selected_paths.view_of(), 500, 8)
+            let local_paths: Vec<str> = []
+            for p in s.selected_paths {
+                let exists = (try std.sys.Fs.exists(p)).ok() ?? false
+                if exists {
+                    local_paths.push(p.clone())
+                }
+            }
+            if local_paths.len() == 0 {
+                show_status(mut s, "No local files selected to back up (use Restore for cloud-only files).", .Warn)
+                return
+            }
+            let expanded = expand_selection_to_files(local_paths.view_of(), 500, 8)
             if expanded.len() == 0 {
                 show_status(mut s, "No regular files found inside the current selection.", .Warn)
                 return
@@ -1310,6 +1455,33 @@ pub fn handle_gui_msg(
                     show_status(mut s, "Restore failed: $err", .Danger)
                 }
             }
+        }
+        .RequestRestoreSelectedOriginal => {
+            if s.busy || s.selected_paths.len() == 0 { return }
+            s.busy = true
+            s.server_status = "Restoring..."
+            show_status(mut s, "Restoring ${s.selected_paths.len()} selected file(s) to their original folders...", .Accent)
+            cmds.after(std.time.Duration { ns: 20_000_000 }, .ExecuteRestoreSelectedOriginal)
+        }
+        .ExecuteRestoreSelectedOriginal => {
+            execute_batch_restore_in_gui(mut s, .None)
+        }
+        .RequestRestoreSelectedToFolder => {
+            if s.busy || s.selected_paths.len() == 0 { return }
+            let start_dir = if s.in_vault_view { s.home_dir.clone() } else { s.current_dir.clone() }
+            match pick_directory_via_zenity("Choose restore folder for selected files", start_dir) {
+                .Ok(.Some(dir)) => {
+                    s.busy = true
+                    s.server_status = "Restoring..."
+                    show_status(mut s, "Restoring ${s.selected_paths.len()} selected file(s) to $dir...", .Accent)
+                    cmds.after(std.time.Duration { ns: 20_000_000 }, .ExecuteRestoreSelectedToFolder(dir))
+                }
+                .Ok(.None) => ()
+                .Err(err) => show_status(mut s, err, .Warn)
+            }
+        }
+        .ExecuteRestoreSelectedToFolder(dest_dir) => {
+            execute_batch_restore_in_gui(mut s, .Some(dest_dir))
         }
         .RequestStreamTelegram => {
             if s.busy { return }
@@ -1916,9 +2088,7 @@ priv fn draw_toolbar(s: GuiState, mut v: ui.View<GuiMsg>) {
         if !s.search_field.value.is_empty() {
             ui.kit.button(mut v, "clr_q", "×", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ClearSearch)
         }
-        if !s.in_vault_view {
-            ui.kit.button(mut v, "sel_all", "Select All", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .SelectAllVisible)
-        }
+        ui.kit.button(mut v, "sel_all", "Select All", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .SelectAllVisible)
         ui.kit.button(mut v, "sort_f", "Sort: ${sort_label(s.sort_by)}", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .CycleSort)
         ui.kit.button(mut v, "sort_d", if s.sort_asc { "↑" } else { "↓" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ToggleSortDir)
         if !s.in_vault_view {
@@ -1966,14 +2136,8 @@ priv fn draw_list_row(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, entry: Brow
             ui.kit.divider_h(mut v, "d", if s.dark_mode { .Dark } else { .Light })
         }
         v.grid("g", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 6.0, style: row_st }, list_tracks()) { mut v =>
-            if is_cloud_only {
-                ui.kit.badge(mut v, "cl", "↓", .Warn, if s.dark_mode { .Dark } else { .Light })
-            } else if s.in_vault_view {
-                ui.kit.badge(mut v, "ok", "✓", .Ok, if s.dark_mode { .Dark } else { .Light })
-            } else {
-                let cstate: ui.kit.CheckState = if selected { .Checked } else { .Unchecked }
-                ui.kit.checkbox(mut v, "cb", "", cstate, .ToggleSelect(entry.path.clone()), if s.dark_mode { .Dark } else { .Light })
-            }
+            let cstate: ui.kit.CheckState = if selected { .Checked } else { .Unchecked }
+            ui.kit.checkbox(mut v, "cb", "", cstate, .ToggleSelect(entry.path.clone()), if s.dark_mode { .Dark } else { .Light })
             v.row("name_cell", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0 }) { mut v =>
                 v.on_click(move row_click_msg)
                 draw_category_chip(mut v, "ic", entry.category, 26.0, 8.5, s.dark_mode)
@@ -2021,10 +2185,8 @@ priv fn draw_grid_card(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, entry: Bro
 
     v.col_ix(idx, ui.Box { w: .Fill, h: .Fixed { pt: 152.0 }, gap: 8.0, style: card_st }) { mut v =>
         v.row("top", ui.Box { w: .Fill, align: .Center }) { mut v =>
-            if !s.in_vault_view && !is_cloud_only {
-                let cstate: ui.kit.CheckState = if selected { .Checked } else { .Unchecked }
-                ui.kit.checkbox(mut v, "cb", "", cstate, .ToggleSelect(entry.path.clone()), if s.dark_mode { .Dark } else { .Light })
-            }
+            let cstate: ui.kit.CheckState = if selected { .Checked } else { .Unchecked }
+            ui.kit.checkbox(mut v, "cb", "", cstate, .ToggleSelect(entry.path.clone()), if s.dark_mode { .Dark } else { .Light })
             v.space()
             ui.kit.badge(mut v, "sb", badge_lbl, badge_tone, if s.dark_mode { .Dark } else { .Light })
         }
@@ -2139,6 +2301,25 @@ priv fn draw_pagination_bar(s: GuiState, shown: u64, mut v: ui.View<GuiMsg>) {
     }
 }
 
+priv fn header_select_state(s: GuiState, shown: u64) -> ui.kit.CheckState {
+    if shown == 0 {
+        return .Unchecked
+    }
+    let count: u64 = 0
+    for i in 0..shown {
+        if is_selected(s, s.entries[i].path) {
+            count += 1
+        }
+    }
+    if count == 0 {
+        .Unchecked
+    } else if count == shown {
+        .Checked
+    } else {
+        .Indeterminate
+    }
+}
+
 priv fn draw_browser_viewport(s: GuiState, mut v: ui.View<GuiMsg>) {
     let t = app_theme(s.dark_mode)
     let wrap_st = v.style(ui.Style {
@@ -2192,8 +2373,8 @@ priv fn draw_browser_viewport(s: GuiState, mut v: ui.View<GuiMsg>) {
         }
         if s.view_mode is .List {
             v.col("list_box", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: wrap_st }) { mut v =>
-                v.grid("cols_head", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(6.0, 0.0) }, list_tracks()) { mut v =>
-                    v.text("c0", "", head_st)
+                v.grid("cols_head", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(6.0, 0.0) }, list_tracks()) { mut v =>
+                    ui.kit.checkbox(mut v, "c0", "", header_select_state(s, shown), .SelectAllVisible, if s.dark_mode { .Dark } else { .Light })
                     v.text("c1", "NAME", head_st)
                     v.text("c2", "SIZE", head_st)
                     v.text("c3", "MODIFIED", head_st)
@@ -2216,6 +2397,9 @@ priv fn draw_browser_viewport(s: GuiState, mut v: ui.View<GuiMsg>) {
             ]
             v.scroll("file_grid", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.col("grid_wrap", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.row("grid_sel_row", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                        ui.kit.checkbox(mut v, "sel_all_cb", "Select all", header_select_state(s, shown), .SelectAllVisible, if s.dark_mode { .Dark } else { .Light })
+                    }
                     v.grid("cards", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets.all(2.0) }, grid_cols) { mut v =>
                         for i in 0..shown {
                             draw_grid_card(s, mut v, i, s.entries[i])
@@ -2229,7 +2413,7 @@ priv fn draw_browser_viewport(s: GuiState, mut v: ui.View<GuiMsg>) {
 }
 
 priv fn draw_selection_bar(s: GuiState, mut v: ui.View<GuiMsg>) {
-    if s.in_vault_view || s.selected_paths.len() == 0 { return }
+    if s.selected_paths.len() == 0 { return }
     let t = app_theme(s.dark_mode)
     let bar_st = v.style(ui.Style {
         bg: .Some(t.accent.with_alpha(if s.dark_mode { 0.20 } else { 0.12 }))
@@ -2242,12 +2426,23 @@ priv fn draw_selection_bar(s: GuiState, mut v: ui.View<GuiMsg>) {
     let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
     let total_bytes: u64 = 0
     let folder_count: u64 = 0
+    let restorable_count: u64 = 0
+    let local_uploadable_count: u64 = 0
     for e in s.entries {
         if is_selected(s, e.path) {
             if e.is_dir {
                 folder_count += 1
+                if !s.in_vault_view {
+                    local_uploadable_count += 1
+                }
             } else {
                 total_bytes += e.size
+                if find_latest_completed_job(s, e.path) is .Some(j) && j.telegram_file_id is .Some(_) {
+                    restorable_count += 1
+                }
+                if !s.in_vault_view && !(e.sync_badge is .CloudOnly { .. }) {
+                    local_uploadable_count += 1
+                }
             }
         }
     }
@@ -2256,13 +2451,27 @@ priv fn draw_selection_bar(s: GuiState, mut v: ui.View<GuiMsg>) {
     } else {
         format_bytes(total_bytes)
     }
+    let show_restore_primary = s.in_vault_view || (local_uploadable_count == 0 && restorable_count > 0)
+    let hint_txt = if show_restore_primary {
+        "SHA-256 verified · never overwrites existing files"
+    } else {
+        "Uploads via local 127.0.0.1 Bot API"
+    }
     v.row("sel_bar", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, gap: 10.0, style: bar_st }) { mut v =>
         ui.kit.badge(mut v, "cnt", "${s.selected_paths.len()} selected", .Accent, if s.dark_mode { .Dark } else { .Light })
         v.text("dt", detail, txt_st)
-        v.text("hint", "Uploads via local 127.0.0.1 Bot API", sub_st)
+        v.text("hint", hint_txt, sub_st)
         v.space()
         ui.kit.button(mut v, "clr", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ClearSelection)
-        ui.kit.button(mut v, "go", if s.busy { "Working..." } else { "Back Up to Telegram" }, ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .BackupSelected)
+        if show_restore_primary {
+            ui.kit.button(mut v, "rst_orig", if s.busy { "Restoring..." } else { "Restore to Original" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy || restorable_count == 0 }, if s.dark_mode { .Dark } else { .Light }, .RequestRestoreSelectedOriginal)
+            ui.kit.button(mut v, "rst_dir", if s.busy { "Restoring..." } else { "Restore to Folder…" }, ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: s.busy || restorable_count == 0 }, if s.dark_mode { .Dark } else { .Light }, .RequestRestoreSelectedToFolder)
+        } else {
+            if restorable_count > 0 {
+                ui.kit.button(mut v, "rst_dir", "Restore to Folder…", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestRestoreSelectedToFolder)
+            }
+            ui.kit.button(mut v, "go", if s.busy { "Working..." } else { "Back Up to Telegram" }, ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .BackupSelected)
+        }
     }
 }
 
@@ -2354,7 +2563,7 @@ priv fn draw_autobackup_drawer(s: GuiState, mut v: ui.View<GuiMsg>) {
                         ui.kit.button(mut v, "uninst_svc", "Uninstall", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .UninstallWatchService)
                     }
                     .Unavailable => {
-                        v.text("no_sysd", "Run 'tgcloud watch run' manually (systemctl unavailable).", muted)
+                        v.text("no_sysd", "Run 'tgcloud watch run' manually (service manager unavailable).", muted)
                     }
                 }
             }

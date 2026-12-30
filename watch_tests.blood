@@ -213,6 +213,15 @@ test "render_systemd_unit emits expected ExecStart and stop policy" {
     assert unit.contains("WantedBy=default.target")
 }
 
+test "render_launchd_plist emits valid label, arguments, and load flags" {
+    let plist = render_launchd_plist("/Applications/TGCloud.app/Contents/MacOS/tgcloud")
+    assert plist.contains("dev.tgcloud.watch")
+    assert plist.contains("/Applications/TGCloud.app/Contents/MacOS/tgcloud")
+    assert plist.contains("<string>watch</string>")
+    assert plist.contains("<string>run</string>")
+    assert plist.contains("<key>RunAtLoad</key>")
+}
+
 test "linux watch.Watch receives create, update, and delete events" {
     if std.os.target_os() != 0u8 { return }
     provide { std.sys.Host, std.os.Libc } {

@@ -281,5 +281,22 @@ test "draw_gui renders categorized Telegram Vault overview, drill-in, and pagina
 
         handle_gui_msg(mut s, .NavigateUp, mut cmds)
         assert s.vault_category == .All
+
+        // Vault multi-select: Select All, toggle one off, Clear, and render restore bar.
+        handle_gui_msg(mut s, .SelectAllVisible, mut cmds)
+        assert s.selected_paths.len() == s.entries.len()
+        let first_path = s.entries[0].path.clone()
+        handle_gui_msg(mut s, .ToggleSelect(first_path), mut cmds)
+        assert s.selected_paths.len() == s.entries.len() - 1
+
+        provide { ui.WindowHost } {
+            s.dark_mode = true
+            let _ = scene.step_host_with(s, mut win, draw_gui)
+            s.dark_mode = false
+            let _ = scene.step_host_with(s, mut win, draw_gui)
+        }
+
+        handle_gui_msg(mut s, .ClearSelection, mut cmds)
+        assert s.selected_paths.len() == 0
     }
 }

@@ -39,12 +39,17 @@ concurrency:
 
 env:
   BLOOD_VERSION: "0.0.26"
-  BLOOD_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+  BLOOD_LINUX_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+  BLOOD_MACOS_SHA256: "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
+  BLOOD_WINDOWS_SHA256: "99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb"
   WGPU_VERSION: "v29.0.1.1"
 
 jobs:
-  release-linux:
+  prepare:
     runs-on: ubuntu-24.04
+    outputs:
+      next_version: ${{ steps.semver.outputs.NEXT_VERSION }}
+      next_tag: ${{ steps.semver.outputs.NEXT_TAG }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -63,6 +68,18 @@ jobs:
           python3 tools/next-semver.py --self-test
           python3 tools/next-semver.py "${args[@]}" >> "$GITHUB_OUTPUT"
           cat release-notes.md
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+
+  release-linux:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Install system build and packaging dependencies
         run: |
@@ -86,7 +103,7 @@ jobs:
           mkdir -p "$HOME/.local/blood"
           url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
           curl -fsSL "$url" -o /tmp/blood.tar.gz
-          echo "${BLOOD_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -
+          echo "${BLOOD_LINUX_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/blood"
           rm -f /tmp/blood.tar.gz
           "$HOME/.local/blood/blood" --version
@@ -139,7 +156,7 @@ jobs:
           curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o /tmp/appimagetool
           chmod +x /tmp/appimagetool
 
-      - name: Check, test, and build TGCloud
+      - name: Check, test, and build TGCloud (Linux)
         run: |
           export PATH="$HOME/.local/blood:$PATH"
           export BLOOD_CC="$PWD/tools/blood-cc.sh"
@@ -151,38 +168,267 @@ jobs:
         env:
           APPIMAGETOOL: /tmp/appimagetool
         run: |
-          tools/package-linux.sh --version "${{ steps.semver.outputs.NEXT_VERSION }}" --out-dir dist
+          tools/package-linux.sh --version "${{ needs.prepare.outputs.next_version }}" --out-dir dist
           ls -lh dist/
-          (cd dist && sha256sum -c SHA256SUMS.txt)
 
-      - name: Smoke-test standalone packaged artifacts
+      - name: Smoke-test standalone Linux package
         run: |
           mkdir -p /tmp/tgcloud-smoke
-          tar -xzf "dist/tgcloud-${{ steps.semver.outputs.NEXT_TAG }}-linux-x86_64.tar.gz" -C /tmp/tgcloud-smoke
-          pkg_dir="/tmp/tgcloud-smoke/tgcloud-${{ steps.semver.outputs.NEXT_TAG }}-linux-x86_64"
+          tar -xzf "dist/tgcloud-${{ needs.prepare.outputs.next_tag }}-linux-x86_64.tar.gz" -C /tmp/tgcloud-smoke
+          pkg_dir="/tmp/tgcloud-smoke/tgcloud-${{ needs.prepare.outputs.next_tag }}-linux-x86_64"
           env -i PATH="$PATH" "$pkg_dir/tgcloud" --help | head -n 10
           env -i PATH="$PATH" "$pkg_dir/tgcloud" status
-          dpkg-deb -I "dist/tgcloud_${{ steps.semver.outputs.NEXT_VERSION }}_amd64.deb"
-          dpkg-deb -c "dist/tgcloud_${{ steps.semver.outputs.NEXT_VERSION }}_amd64.deb" | head -n 20
+          dpkg-deb -I "dist/tgcloud_${{ needs.prepare.outputs.next_version }}_amd64.deb"
           rm -rf /tmp/tgcloud-smoke
 
-      - name: Upload workflow artifacts
+      - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: tgcloud-${{ steps.semver.outputs.NEXT_TAG }}-linux-x86_64
-          path: dist/*
+          name: tgcloud-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.AppImage
+
+  release-macos:
+    needs: prepare
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies (Homebrew)
+        run: |
+          brew install cmake gperf openssl@3 llvm@19
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-v2
+
+      - name: Install pinned Blood toolchain
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.local/blood"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          curl -fsSL "$url" -o /tmp/blood.tar.gz
+          echo "${BLOOD_MACOS_SHA256}  /tmp/blood.tar.gz" | shasum -a 256 -c -
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/blood"
+          rm -f /tmp/blood.tar.gz
+          "$HOME/.local/blood/blood" --version
+
+      - name: Cache vendor TDLib and Local Bot API artifacts
+        id: tdlib-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/telegram-bot-api
+            vendor/tdlib
+          key: tdlib-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-local-bot-api.sh', 'tools/build-tdjson.sh') }}
+
+      - name: Build pinned Local Bot API server and libtdjson.dylib
+        if: steps.tdlib-cache.outputs.cache-hit != 'true'
+        run: |
+          tools/build-local-bot-api.sh --jobs 3
+          tools/build-tdjson.sh --jobs 3
+
+      - name: Install libtdjson.dylib into /usr/local/lib for blood test
+        run: |
+          sudo mkdir -p /usr/local/lib
+          sudo cp -a vendor/tdlib/macos-arm64/lib/libtdjson*.dylib /usr/local/lib/
+
+      - name: Check, test, and build TGCloud (macOS arm64)
+        run: |
+          export PATH="$HOME/.local/blood:$PATH"
+          blood check
+          blood test
+          blood build tgcloud.main -o ./tgcloud
+
+      - name: Package TGCloud.app into .dmg
+        run: |
+          tools/package-macos.sh --version "${{ needs.prepare.outputs.next_version }}" --out-dir dist
+          ls -lh dist/
+
+      - name: Smoke-test mounted .dmg
+        run: |
+          dmg="dist/TGCloud-${{ needs.prepare.outputs.next_tag }}-macos-arm64.dmg"
+          mnt="$(mktemp -d)"
+          hdiutil attach "$dmg" -mountpoint "$mnt" -nobrowse -quiet
+          "$mnt/TGCloud.app/Contents/MacOS/tgcloud" --help | head -n 10
+          "$mnt/TGCloud.app/Contents/MacOS/tgcloud" status
+          hdiutil detach "$mnt" -quiet
+          rm -rf "$mnt"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgcloud-macos-arm64
+          path: dist/*.dmg
+
+  release-windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Configure git line endings for Blood
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - uses: actions/checkout@v4
+
+      - name: Install gperf and ensure LLVM/Clang 19+
+        shell: pwsh
+        run: |
+          choco install -y gperf
+          $needLlvm = $true
+          $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+          if ($clang) {
+            $verLine = (& clang.exe --version | Select-Object -First 1)
+            Write-Host "preinstalled clang: $verLine"
+            if ($verLine -match 'version (\d+)\.' -and [int]$Matches[1] -ge 19) {
+              $needLlvm = $false
+            }
+          }
+          if ($needLlvm) {
+            choco install -y llvm --version=19.1.7
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+      - name: Cache vcpkg OpenSSL and zlib
+        id: vcpkg-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VCPKG_INSTALLATION_ROOT }}\installed\x64-windows
+          key: vcpkg-win-x64-openssl-zlib-v1
+
+      - name: Install OpenSSL and zlib via vcpkg
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl:x64-windows zlib:x64-windows
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~\blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-v2
+
+      - name: Install pinned Blood toolchain
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:USERPROFILE "blood"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $zip = Join-Path $env:TEMP "blood.zip"
+          $url = "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_VERSION)/blood-$($env:BLOOD_VERSION)-windows-x86_64.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($got -ne $env:BLOOD_WINDOWS_SHA256.ToLower()) {
+            throw "Blood SHA-256 mismatch: expected $($env:BLOOD_WINDOWS_SHA256) got $got"
+          }
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          Remove-Item -Force $zip
+          $bloodExe = Get-ChildItem -Path $dest -Recurse -Filter "blood.exe" | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found inside archive" }
+          & $bloodExe.FullName --version
+
+      - name: Cache vendor TDLib and Local Bot API artifacts
+        id: tdlib-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/telegram-bot-api
+            vendor/tdlib
+          key: tdlib-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-windows-tdlib.ps1') }}
+
+      - name: Build pinned Local Bot API server and tdjson.dll
+        if: steps.tdlib-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          VCPKG_ROOT: ${{ env.VCPKG_INSTALLATION_ROOT }}
+        run: |
+          pwsh -File tools/build-windows-tdlib.ps1 -Jobs 3
+
+      - name: Check, test, and build TGCloud (Windows x86_64)
+        shell: pwsh
+        run: |
+          $bloodExe = Get-ChildItem -Path (Join-Path $env:USERPROFILE "blood") -Recurse -Filter "blood.exe" | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found" }
+          $env:PATH = "$($bloodExe.DirectoryName);$PWD\vendor\tdlib\windows-x86_64\lib;$env:PATH"
+          blood check
+          blood test
+          blood build tgcloud.main -o tgcloud.exe
+
+      - name: Package portable .zip
+        shell: pwsh
+        run: |
+          pwsh -File tools/package-windows.ps1 -Version "${{ needs.prepare.outputs.next_version }}" -OutDir dist
+          Get-ChildItem dist\
+
+      - name: Smoke-test extracted Windows package
+        shell: pwsh
+        run: |
+          $zip = "dist\tgcloud-${{ needs.prepare.outputs.next_tag }}-windows-x86_64.zip"
+          $smoke = Join-Path $env:TEMP "tgcloud-win-smoke"
+          if (Test-Path $smoke) { Remove-Item -Recurse -Force $smoke }
+          Expand-Archive -Path $zip -DestinationPath $smoke -Force
+          $exe = Join-Path $smoke "tgcloud-${{ needs.prepare.outputs.next_tag }}-windows-x86_64\tgcloud.exe"
+          & $exe --help | Select-Object -First 10
+          & $exe status
+          Remove-Item -Recurse -Force $smoke
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgcloud-windows-x86_64
+          path: dist/*.zip
+
+  publish:
+    needs: [prepare, release-linux, release-macos, release-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          cd release-assets
+          rm -f SHA256SUMS.txt release-notes.md
+          shopt -s nullglob
+          files=( *.tar.gz *.deb *.AppImage *.dmg *.zip )
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          ls -lh
+
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: .
 
       - name: Create git tag and publish GitHub Release
         if: ${{ inputs.dry_run != true }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="${{ steps.semver.outputs.NEXT_TAG }}"
+          tag="${{ needs.prepare.outputs.next_tag }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$tag" -m "TGCloud $tag"
           git push origin "$tag"
-          gh_args=(release create "$tag" dist/* --title "TGCloud $tag" --notes-file release-notes.md)
+          gh_args=(release create "$tag" release-assets/* --title "TGCloud $tag" --notes-file release-notes.md)
           if [ "${{ inputs.prerelease }}" = "true" ]; then
             gh_args+=(--prerelease)
           fi

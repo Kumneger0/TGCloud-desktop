@@ -28,20 +28,28 @@ priv const MAX_STDERR_CAPTURE_BYTES: u64 = 16_384
 priv const LOCK_FILE_NAME: str = "tgcloud-bot-api.lock"
 priv const EXEC_MODE_MASK: u16 = 73 // 0o111
 
-/// Detects the supported Linux architecture directory name for bundled binaries.
+priv fn server_binary_name() -> str {
+    "telegram-bot-api${std.os.EXE_SUFFIX}"
+}
+
+/// Detects the supported host platform/architecture directory name for bundled binaries.
 pub fn detect_host_arch() -> str fails { ManagerError } {
-    if !(std.os.target() is .Linux) {
-        fail ManagerError.UnsupportedPlatform {
-            detail: "TGCloud currently bundles and manages Local Bot API server on Linux only"
+    let os_prefix = match std.os.target() {
+        .Linux => "linux"
+        .MacOs => "macos"
+        .Windows => "windows"
+        .Wasm => fail ManagerError.UnsupportedPlatform {
+            detail: "TGCloud Local Bot API server is supported on Linux, macOS, and Windows"
         }
     }
-    match std.os.host_arch_raw() {
-        .Some(.X86_64) => "linux-x86_64"
-        .Some(.Aarch64) => "linux-arm64"
+    let arch_suffix = match std.os.host_arch_raw() {
+        .Some(.X86_64) => "x86_64"
+        .Some(.Aarch64) => "arm64"
         .None => fail ManagerError.UnsupportedPlatform {
             detail: "unsupported CPU architecture (supported: x86_64, aarch64)"
         }
     }
+    "$os_prefix-$arch_suffix"
 }
 
 priv fn validate_binary_candidate(path: str) -> str needs { std.sys.Fs } fails { ManagerError } {
@@ -60,7 +68,7 @@ priv fn validate_binary_candidate(path: str) -> str needs { std.sys.Fs } fails {
     if !(st.kind is .File) {
         fail ManagerError.BinaryNotExecutable { path: resolved }
     }
-    if st.mode != 0 && (st.mode & EXEC_MODE_MASK) == 0 {
+    if !(std.os.target() is .Windows) && st.mode != 0 && (st.mode & EXEC_MODE_MASK) == 0 {
         fail ManagerError.BinaryNotExecutable { path: resolved }
     }
     resolved
@@ -81,17 +89,19 @@ pub fn resolve_server_binary(
     }
 
     let arch = detect_host_arch()?
+    let bin_name = server_binary_name()
     let candidates: Vec<str> = []
     if (try std.sys.Process.self_path()).ok() is .Some(self_exe) {
         if (try std.path.parent(self_exe)).ok() is .Some(exe_dir) {
-            candidates.push(std.path.join(exe_dir, "telegram-bot-api"))
-            candidates.push(std.path.join(exe_dir, "vendor/telegram-bot-api/$arch/bin/telegram-bot-api"))
+            candidates.push(std.path.join(exe_dir, bin_name))
+            candidates.push(std.path.join(exe_dir, "vendor/telegram-bot-api/$arch/bin/$bin_name"))
             if (try std.path.parent(exe_dir)).ok() is .Some(parent_dir) {
-                candidates.push(std.path.join(parent_dir, "vendor/telegram-bot-api/$arch/bin/telegram-bot-api"))
+                candidates.push(std.path.join(parent_dir, "Resources/$bin_name"))
+                candidates.push(std.path.join(parent_dir, "vendor/telegram-bot-api/$arch/bin/$bin_name"))
             }
         }
     }
-    candidates.push("vendor/telegram-bot-api/$arch/bin/telegram-bot-api")
+    candidates.push("vendor/telegram-bot-api/$arch/bin/$bin_name")
 
     let searched = ""
     for i in 0..candidates.len() {
@@ -618,6 +628,9 @@ pub fn LocalBotApiManager.stop(
                 drain_stderr_bounded(mut child, mut m.stderr_buf, 20_000_000)
                 let _ = try child.close_exit()
                 exit_opt = .Some(ex)
+            } else if std.os.target() is .Windows {
+                child.abort()
+                forced_kill = true
             } else {
                 // Official graceful stop signal checked in telegram-bot-api: SignalType::Quit (SIGINT/SIGTERM/SIGQUIT).
                 std.sys.Process.kill(pid, std.sys.Signal.Term.number()) catch {

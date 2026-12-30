@@ -84,10 +84,26 @@ pub fn default_auto_backup_config() -> AutoBackupConfig {
     }
 }
 
-/// Resolves the Auto-Backup JSON config path (`TGCLOUD_WATCH_CONFIG`, then XDG config).
+/// Resolves the Auto-Backup JSON config path (`TGCLOUD_WATCH_CONFIG`, then OS config dir).
 pub fn default_watch_config_path() -> str needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("TGCLOUD_WATCH_CONFIG") is .Some(override_path) {
         return override_path
+    }
+    match std.os.target() {
+        .MacOs => {
+            if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+                return std.path.join(home, "Library/Application Support/TGCloud/auto-backup.json")
+            }
+        }
+        .Windows => {
+            if std.sys.Env.var_non_empty("APPDATA") is .Some(roaming) {
+                return std.path.join(roaming, "TGCloud\\auto-backup.json")
+            }
+            if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(local) {
+                return std.path.join(local, "TGCloud\\auto-backup.json")
+            }
+        }
+        _ => ()
     }
     if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
         return std.path.join(xdg, "tgcloud/auto-backup.json")
@@ -164,8 +180,17 @@ pub fn is_path_inside(path: str, dir: str) -> bool {
 
 priv fn is_system_watch_root(norm: str) -> bool {
     match norm {
-        "" | "/" | "/proc" | "/sys" | "/dev" | "/etc" | "/usr" | "/var" | "/tmp" | "/run" => true
-        _ => false
+        "" | "/" | "/proc" | "/sys" | "/dev" | "/etc" | "/usr" | "/var" | "/tmp" | "/run" |
+        "/System" | "/Library" => true
+        _ => {
+            let lower = ascii_lower_str(norm).replace("\\", "/")
+            if lower.len() == 2 && lower.byte(1) == ':' { return true }
+            if lower.len() == 3 && lower.byte(1) == ':' && lower.byte(2) == '/' { return true }
+            if lower.len() >= 3 && lower.byte(1) == ':' && lower.byte(2) == '/' && lower[3..] == "windows" {
+                return true
+            }
+            false
+        }
     }
 }
 
@@ -1137,34 +1162,155 @@ priv fn run_systemctl_user(args: [str]) -> Result<str, str> needs { std.sys.Proc
     .Ok(out.stdout.trim())
 }
 
-/// Queries whether `tgcloud-watch.service` is installed and active.
-pub fn query_systemd_service_state() -> ServiceState needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let unit_path = systemd_user_unit_path()
-    let installed = (try std.sys.Fs.exists(unit_path)).ok() ?? false
-    if !installed {
-        return .NotInstalled
+priv const LAUNCHD_LABEL: str = "dev.tgcloud.watch"
+priv const LAUNCHD_PLIST_NAME: str = "dev.tgcloud.watch.plist"
+priv const WIN_TASK_NAME: str = "TGCloudAutoBackup"
+
+/// Returns the macOS launchd user agent plist path.
+pub fn launchd_agent_plist_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return std.path.join(home, "Library/LaunchAgents/$LAUNCHD_PLIST_NAME")
     }
-    match run_systemctl_user(["is-active", SYSTEMD_UNIT_NAME]) {
-        .Ok(state) => {
-            if state == "active" { .Active } else { .Inactive }
+    "Library/LaunchAgents/$LAUNCHD_PLIST_NAME"
+}
+
+/// Renders the macOS `launchd` user agent plist for `tgcloud watch run`.
+pub fn render_launchd_plist(exec_path: str) -> str {
+    let esc = exec_path.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>Label</key>
+      <string>$LAUNCHD_LABEL</string>
+      <key>ProgramArguments</key>
+      <array>
+        <string>$esc</string>
+        <string>watch</string>
+        <string>run</string>
+      </array>
+      <key>RunAtLoad</key>
+      <true/>
+      <key>KeepAlive</key>
+      <true/>
+    </dict>
+    </plist>
+    """
+}
+
+priv fn run_cmd_capture(program: str, args: [str]) -> Result<str, str> needs { std.sys.Process } {
+    let owned_args: Vec<str> = []
+    for a in args {
+        owned_args.push(a.clone())
+    }
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: owned_args
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 10_000_000_000
+        raw_win_args: .None
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => return .Err("$program unavailable: $kind")
+        std.sys.Nonzero { output } => {
+            let msg = output.stderr.trim()
+            if msg.is_empty() {
+                return .Err(output.stdout.trim())
+            }
+            return .Err(msg)
         }
-        .Err(err) => {
-            if err == "inactive" || err == "failed" || err == "deactivating" {
-                .Inactive
-            } else if std.text.starts_with(err, "systemctl unavailable") {
-                .Unavailable
-            } else {
-                .Inactive
+    }
+    .Ok(out.stdout.trim())
+}
+
+/// Queries whether the background Auto-Backup service is installed and active
+/// (`systemd --user` on Linux, `launchd` on macOS, Scheduled Task on Windows).
+pub fn query_systemd_service_state() -> ServiceState needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match std.os.target() {
+        .MacOs => {
+            let plist_path = launchd_agent_plist_path()
+            let installed = (try std.sys.Fs.exists(plist_path)).ok() ?? false
+            if !installed { return .NotInstalled }
+            match run_cmd_capture("launchctl", ["list", LAUNCHD_LABEL]) {
+                .Ok(_) => .Active
+                .Err(err) => if std.text.starts_with(err, "launchctl unavailable") { .Unavailable } else { .Inactive }
+            }
+        }
+        .Windows => {
+            match run_cmd_capture("schtasks", ["/Query", "/TN", WIN_TASK_NAME, "/FO", "LIST"]) {
+                .Ok(out) => {
+                    let lower = ascii_lower_str(out)
+                    if lower.contains("running") { .Active } else { .Inactive }
+                }
+                .Err(err) => if std.text.starts_with(err, "schtasks unavailable") { .Unavailable } else { .NotInstalled }
+            }
+        }
+        _ => {
+            let unit_path = systemd_user_unit_path()
+            let installed = (try std.sys.Fs.exists(unit_path)).ok() ?? false
+            if !installed {
+                return .NotInstalled
+            }
+            match run_systemctl_user(["is-active", SYSTEMD_UNIT_NAME]) {
+                .Ok(state) => {
+                    if state == "active" { .Active } else { .Inactive }
+                }
+                .Err(err) => {
+                    if err == "inactive" || err == "failed" || err == "deactivating" {
+                        .Inactive
+                    } else if std.text.starts_with(err, "systemctl unavailable") {
+                        .Unavailable
+                    } else {
+                        .Inactive
+                    }
+                }
             }
         }
     }
 }
 
-/// Writes, reloads, enables, and starts `tgcloud-watch.service`.
+/// Installs, enables, and starts the background Auto-Backup service for the current OS.
 pub fn install_systemd_user_service() -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let exec_path = match resolve_service_exec_path() {
         .Ok(p) => p
         .Err(e) => return .Err(e)
+    }
+    match std.os.target() {
+        .MacOs => {
+            let plist_path = launchd_agent_plist_path()
+            if (try std.path.parent(plist_path)).ok() is .Some(parent) && !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) catch {
+                    std.sys.IoError { kind, .. } => {
+                        return .Err("failed to create LaunchAgents dir '$parent': $kind")
+                    }
+                }
+            }
+            let plist_text = "${render_launchd_plist(exec_path)}\n"
+            std.sys.Fs.write(plist_path, std.bytes.of_str(plist_text)) catch {
+                std.sys.IoError { kind, .. } => {
+                    return .Err("failed to write launchd plist '$plist_path': $kind")
+                }
+            }
+            let _ = match run_cmd_capture("launchctl", ["load", "-w", plist_path.clone()]) {
+                .Ok(s) => s
+                .Err(e) => return .Err("launchctl load failed: $e")
+            }
+            return .Ok(plist_path)
+        }
+        .Windows => {
+            let task_cmd = "\"$exec_path\" watch run"
+            let _ = match run_cmd_capture("schtasks", ["/Create", "/F", "/SC", "ONLOGON", "/TN", WIN_TASK_NAME, "/TR", task_cmd]) {
+                .Ok(s) => s
+                .Err(e) => return .Err("schtasks /Create failed: $e")
+            }
+            let _ = run_cmd_capture("schtasks", ["/Run", "/TN", WIN_TASK_NAME])
+            return .Ok(WIN_TASK_NAME.clone())
+        }
+        _ => ()
     }
     let unit_path = systemd_user_unit_path()
     if (try std.path.parent(unit_path)).ok() is .Some(parent) && !parent.is_empty() {
@@ -1191,8 +1337,30 @@ pub fn install_systemd_user_service() -> Result<str, str> needs { std.sys.Fs, st
     .Ok(unit_path)
 }
 
-/// Stops, disables, removes `tgcloud-watch.service`, and reloads systemd user units.
+/// Stops, disables, and removes the background Auto-Backup service for the current OS.
 pub fn uninstall_systemd_user_service() -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match std.os.target() {
+        .MacOs => {
+            let plist_path = launchd_agent_plist_path()
+            let _ = run_cmd_capture("launchctl", ["unload", "-w", plist_path.clone()])
+            if (try std.sys.Fs.exists(plist_path)).ok() ?? false {
+                std.sys.Fs.remove(plist_path) catch {
+                    std.sys.IoError { kind, .. } => {
+                        return .Err("failed to remove '$plist_path': $kind")
+                    }
+                }
+            }
+            return .Ok(())
+        }
+        .Windows => {
+            let _ = run_cmd_capture("schtasks", ["/End", "/TN", WIN_TASK_NAME])
+            match run_cmd_capture("schtasks", ["/Delete", "/F", "/TN", WIN_TASK_NAME]) {
+                .Ok(_) => return .Ok(())
+                .Err(e) => return .Err("schtasks /Delete failed: $e")
+            }
+        }
+        _ => ()
+    }
     let _ = run_systemctl_user(["disable", "--now", SYSTEMD_UNIT_NAME])
     let unit_path = systemd_user_unit_path()
     if (try std.sys.Fs.exists(unit_path)).ok() ?? false {
@@ -1206,18 +1374,48 @@ pub fn uninstall_systemd_user_service() -> Result<(), str> needs { std.sys.Fs, s
     .Ok(())
 }
 
-/// Starts the installed `tgcloud-watch.service`.
-pub fn start_systemd_service() -> Result<(), str> needs { std.sys.Process } {
-    match run_systemctl_user(["start", SYSTEMD_UNIT_NAME]) {
-        .Ok(_) => .Ok(())
-        .Err(e) => .Err("failed to start $SYSTEMD_UNIT_NAME: $e")
+/// Starts the installed background Auto-Backup service for the current OS.
+pub fn start_systemd_service() -> Result<(), str> needs { std.sys.Env, std.sys.Process } {
+    match std.os.target() {
+        .MacOs => {
+            let plist_path = launchd_agent_plist_path()
+            match run_cmd_capture("launchctl", ["load", "-w", plist_path]) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err("failed to start $LAUNCHD_LABEL: $e")
+            }
+        }
+        .Windows => {
+            match run_cmd_capture("schtasks", ["/Run", "/TN", WIN_TASK_NAME]) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err("failed to start $WIN_TASK_NAME: $e")
+            }
+        }
+        _ => match run_systemctl_user(["start", SYSTEMD_UNIT_NAME]) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err("failed to start $SYSTEMD_UNIT_NAME: $e")
+        }
     }
 }
 
-/// Stops the running `tgcloud-watch.service`.
-pub fn stop_systemd_service() -> Result<(), str> needs { std.sys.Process } {
-    match run_systemctl_user(["stop", SYSTEMD_UNIT_NAME]) {
-        .Ok(_) => .Ok(())
-        .Err(e) => .Err("failed to stop $SYSTEMD_UNIT_NAME: $e")
+/// Stops the running background Auto-Backup service for the current OS.
+pub fn stop_systemd_service() -> Result<(), str> needs { std.sys.Env, std.sys.Process } {
+    match std.os.target() {
+        .MacOs => {
+            let plist_path = launchd_agent_plist_path()
+            match run_cmd_capture("launchctl", ["unload", "-w", plist_path]) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err("failed to stop $LAUNCHD_LABEL: $e")
+            }
+        }
+        .Windows => {
+            match run_cmd_capture("schtasks", ["/End", "/TN", WIN_TASK_NAME]) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err("failed to stop $WIN_TASK_NAME: $e")
+            }
+        }
+        _ => match run_systemctl_user(["stop", SYSTEMD_UNIT_NAME]) {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err("failed to stop $SYSTEMD_UNIT_NAME: $e")
+        }
     }
 }
