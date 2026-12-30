@@ -5,7 +5,7 @@
 <h1 align="center">TGCloud Desktop</h1>
 
 <p align="center">
-  A native desktop backup client (Linux, macOS, Windows) written in <a href="https://github.com/anomalyco/blood">Blood</a> that backs up files and folders to your private Telegram channel using Telegram's self-hosted <strong>Local Bot API server</strong> (up to 2 GB per file).
+  A native desktop backup client (Linux, macOS, Windows) written in <a href="https://github.com/anomalyco/blood">Blood</a> that turns your private Telegram channel into <strong>unlimited cloud storage</strong> using Telegram's self-hosted <strong>Local Bot API server</strong> (up to 2 GB per file).
 </p>
 
 ---
