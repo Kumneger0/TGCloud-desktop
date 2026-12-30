@@ -29,6 +29,14 @@ on:
         description: "Build & upload artifacts only (do not create tag or GitHub Release)"
         type: boolean
         default: false
+      build_macos:
+        description: "Build macOS Apple Silicon (.dmg) artifact"
+        type: boolean
+        default: true
+      build_windows:
+        description: "Build Windows x86_64 (.zip) artifact"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -192,6 +200,7 @@ jobs:
 
   release-macos:
     needs: prepare
+    if: ${{ inputs.build_macos != false }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -269,6 +278,7 @@ jobs:
 
   release-windows:
     needs: prepare
+    if: ${{ inputs.build_windows != false }}
     runs-on: windows-latest
     steps:
       - name: Configure git line endings for Blood
@@ -390,6 +400,14 @@ jobs:
 
   publish:
     needs: [prepare, release-linux, release-macos, release-windows]
+    if: >-
+      ${{
+        always()
+        && needs.prepare.result == 'success'
+        && needs.release-linux.result == 'success'
+        && (needs.release-macos.result == 'success' || needs.release-macos.result == 'skipped')
+        && (needs.release-windows.result == 'success' || needs.release-windows.result == 'skipped')
+      }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -408,6 +426,10 @@ jobs:
           rm -f SHA256SUMS.txt release-notes.md
           shopt -s nullglob
           files=( *.tar.gz *.deb *.AppImage *.dmg *.zip )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No release assets found" >&2
+            exit 1
+          fi
           sha256sum "${files[@]}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           ls -lh
