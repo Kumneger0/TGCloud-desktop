@@ -78,7 +78,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/blood
-          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-v2
 
       - name: Install pinned Blood toolchain
         if: steps.blood-cache.outputs.cache-hit != 'true'
@@ -87,8 +87,9 @@ jobs:
           url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
           curl -fsSL "$url" -o /tmp/blood.tar.gz
           echo "${BLOOD_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/blood" --strip-components=1
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/blood"
           rm -f /tmp/blood.tar.gz
+          "$HOME/.local/blood/blood" --version
 
       - name: Cache wgpu-native
         id: wgpu-cache
