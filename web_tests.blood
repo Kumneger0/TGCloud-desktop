@@ -18,13 +18,13 @@ test "web UI serves HTML without token and rejects unauthorized or cross-host AP
             assert root.status == 200
             assert root.content_type.contains("text/html")
 
-            let no_tok = http.call(.Get, "/api/state")
+            let no_tok = http.call(.Get, "/api/state", "Host: 127.0.0.1:43210\r\n")
             assert no_tok.status == 401
 
             let bad_host = http.call(.Get, "/api/state", "Host: evil.example\r\nX-TGCloud-Token: $token\r\n")
             assert bad_host.status == 403
 
-            let bad_origin = http.call(.Get, "/api/state", "Origin: https://evil.example\r\nX-TGCloud-Token: $token\r\n")
+            let bad_origin = http.call(.Get, "/api/state", "Host: 127.0.0.1:43210\r\nOrigin: https://evil.example\r\nX-TGCloud-Token: $token\r\n")
             assert bad_origin.status == 403
 
             let browse_ok = http.call(.Get, "/api/browse?path=${td.path()}", "Host: 127.0.0.1:43210\r\nX-TGCloud-Token: $token\r\n")
@@ -40,8 +40,9 @@ test "web UI serves HTML without token and rejects unauthorized or cross-host AP
             assert settings.status == 200
             match settings.body {
                 .Text(txt) => {
-                    assert txt.contains("has_api_hash")
-                    assert !txt.contains("api_hash\"")
+                    assert txt.contains("\"has_api_hash\"")
+                    assert !txt.contains("\"api_hash\"")
+                    assert !txt.contains("\"bot_token\"")
                 }
                 _ => ()
             }
