@@ -377,7 +377,7 @@ pub fn local_file_uri(abs_path: str) -> str fails { ConfigError } {
     }
 }
 
-priv fn default_data_root() -> str needs { std.sys.Env } {
+pub fn default_data_root() -> str needs { std.sys.Env } {
     match std.os.target() {
         .MacOs => {
             if std.sys.Env.var_non_empty("HOME") is .Some(home) {
@@ -406,7 +406,7 @@ priv fn default_data_root() -> str needs { std.sys.Env } {
     ".tgcloud"
 }
 
-priv fn default_temp_root() -> str needs { std.sys.Env } {
+pub fn default_temp_root() -> str needs { std.sys.Env } {
     match std.os.target() {
         .MacOs => {
             if std.sys.Env.var_non_empty("HOME") is .Some(home) {

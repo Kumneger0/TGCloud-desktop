@@ -94,6 +94,6 @@ jobs:
           export PATH="$HOME/.local/blood:$PATH"
           export BLOOD_CC="$PWD/tools/blood-cc.sh"
           blood check
-          blood lint browser.blood gui.blood tdjson.blood stream.blood preview.blood watch.blood main.blood
+          blood lint browser.blood gui.blood tdjson.blood stream.blood preview.blood watch.blood web.blood web_ui.blood main.blood
           blood test
           blood build tgcloud.main -o ./tgcloud

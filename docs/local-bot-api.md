@@ -106,3 +106,14 @@ Per Telegram's documentation, if your bot was previously used on `https://api.te
 - Installed via the official SHA-256-verified release archive into `~/.local/blood`.
 - Dependencies are declared with `source: .Blood` in `package.blood` and locked with commit SHA + BLAKE3 hashes in `package.lock`.
 - On slow or offline networks, point `BLOOD_PKG_OFFICIAL_REPO` to a local sparse checkout of `anomalyco/blood` at tag `v0.0.26` (with `BLOOD_PKG_ALLOW_LOCAL=1`).
+
+## Local Web UI Security Model
+
+`TGCLOUD_UI=web tgcloud` and `tgcloud web [--port N] [--no-open]` serve a self-contained single-page app from the same binary over loopback HTTP (`tgcloud` defaults to the native GPU window):
+
+- **Loopback only**: Binds exclusively to `127.0.0.1` via `http.listen(port)`.
+- **Session token**: Generates a 128-bit random token (`std.sys.Random.bytes(16)`) passed in the URL fragment (`#t=<token>`), never logged in referrers or server logs. The UI stores it in `sessionStorage`, strips the hash via `history.replaceState`, and sends `X-TGCloud-Token` on all `/api/*` requests (and `?t=` for `/api/file`).
+- **Origin & Host checks**: Compares tokens in constant time and rejects requests with a `Host` or `Origin` outside `127.0.0.1:<port>` / `localhost:<port>`. Responses set `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and `Referrer-Policy: no-referrer`.
+- **Write-only secrets**: `/api/settings` returns `has_api_hash` / `has_bot_token` booleans only; plaintext secrets are never sent back to the browser.
+- **File access allow-list**: `/api/file` only serves files inside `HOME` or recorded completed job `source_path` entries, and caps HTTP `Range` slices at 2 MiB via `std.sys.Fs.read_at`.
+- **Lifecycle**: Stops any active preview stream and exits cleanly on `SIGINT`/`SIGTERM`, `POST /api/quit`, or after 90 s without a tab heartbeat ping (once a tab has connected).

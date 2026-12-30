@@ -92,7 +92,9 @@ Optional Linux tools: `ffmpeg` (video thumbnails) and `zenity` (native file/fold
 ## CLI Usage
 
 ```sh
-tgcloud                              # Launch the desktop GUI
+tgcloud                              # Launch the native GPU desktop window (set TGCLOUD_UI=web for Web UI)
+tgcloud gui                          # Launch the native GPU desktop window
+tgcloud web [--port N] [--no-open]   # Run the optional loopback Web UI in your browser
 tgcloud status                       # Check server binary and job queue summary
 tgcloud verify                       # Verify bot token and channel access
 tgcloud backup <file>...             # Back up files to your Telegram channel
@@ -104,6 +106,12 @@ tgcloud watch install-service        # Enable background watcher (systemd --user
 tgcloud watch uninstall-service      # Stop and remove background watcher
 tgcloud --help                       # Show full help
 ```
+
+### Having blurry or soft fonts in the GPU window?
+
+TGCloud defaults to the native GPU window. On some Linux/1080p (non-HiDPI) displays, GPU-rendered text can look soft or blurry because it doesn't use native browser/OS subpixel font rendering.
+
+If you run into that, switch to the local Web UI with `TGCLOUD_UI=web` (or run `tgcloud web`) — it runs from the same binary on `127.0.0.1` and renders with your browser's crisp native fonts. If you already keep a browser open, `tgcloud web --no-open` adds minimal memory (~17 MiB for the server plus one tab).
 
 ---
 

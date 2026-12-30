@@ -1,0 +1,1523 @@
+namespace tgcloud
+
+priv const WEB_FILE_CHUNK_MAX: u64 = 2_097_152 // 2 MiB per Range response
+priv const WEB_THUMB_MAX_BYTES: u64 = 524_288 // 512 KiB cap for cached 320px JPEG thumbnails
+priv const WEB_IDLE_SHUTDOWN_MS: u64 = 90_000
+
+@derive(Eq, Show, std.Json)
+struct WebErrorBody {
+    error: str
+}
+
+@derive(Eq, Show, std.Json)
+struct WebOkBody {
+    ok: bool = true
+    message: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+struct WebPlaceJson {
+    id: str
+    label: str
+    path: str
+    is_vault: bool
+}
+
+@derive(Eq, Show, std.Json)
+struct WebSummaryJson {
+    queued: u64
+    running: u64
+    retry_pending: u64
+    completed: u64
+    failed: u64
+}
+
+@derive(Eq, Show, std.Json)
+struct WebStateJson {
+    configured: bool
+    binary_ok: bool
+    home_dir: str
+    places: Vec<WebPlaceJson>
+    summary: WebSummaryJson
+    backed_up_bytes: u64
+    watch_enabled: bool
+    watch_state: str
+    watch_targets: u64
+    watched_paths: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+struct WebCrumbJson {
+    label: str
+    path: str
+}
+
+@derive(Eq, Show, std.Json)
+struct WebEntryJson {
+    path: str
+    name: str
+    is_dir: bool
+    category: str
+    size: u64
+    modified_ns: i64
+    sync_badge: str
+    msg_id: i64
+    folder_count: u64
+    has_backup: bool
+}
+
+@derive(Eq, Show, std.Json)
+struct WebBrowseJson {
+    path: str
+    breadcrumbs: Vec<WebCrumbJson>
+    entries: Vec<WebEntryJson>
+}
+
+@derive(Eq, Show, std.Json)
+struct WebVaultStatsJson {
+    total_count: u64
+    total_bytes: u64
+    images_count: u64
+    images_bytes: u64
+    videos_count: u64
+    videos_bytes: u64
+    documents_count: u64
+    documents_bytes: u64
+    audio_count: u64
+    audio_bytes: u64
+    archives_count: u64
+    archives_bytes: u64
+    other_count: u64
+    other_bytes: u64
+    cloud_only_count: u64
+    cloud_only_bytes: u64
+}
+
+@derive(Eq, Show, std.Json)
+struct WebVaultJson {
+    entries: Vec<WebEntryJson>
+    stats: WebVaultStatsJson
+    total: u64
+}
+
+@derive(Eq, Show, std.Json)
+struct WebJobJson {
+    id: str
+    file_name: str
+    file_size: u64
+    status: str
+    attempt_count: u64
+    telegram_message_id: Option<i64>
+    last_error: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+struct WebJobsJson {
+    jobs: Vec<WebJobJson>
+}
+
+@derive(Eq, Show, std.Json)
+struct WebPathsReq {
+    paths: Vec<str>
+    dest: Option<str> = .None
+    pending_only: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+struct WebPathReq {
+    path: str
+}
+
+@derive(Eq, Show, std.Json)
+struct WebBackupResp {
+    queued: u64
+    op_id: str
+}
+
+@derive(Eq, Show, std.Json)
+struct WebRestoreResp {
+    count: u64
+    op_id: str
+}
+
+@derive(Eq, Show, std.Json)
+struct WebOpJson {
+    done: bool
+    kind: str
+    ok: bool = true
+    restored: u64 = 0
+    failed: u64 = 0
+    error: str = ""
+    message: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+struct WebStreamResp {
+    url: str
+}
+
+@derive(Eq, Show, std.Json)
+struct WebSettingsJson {
+    channel_id: str
+    api_id: i64
+    has_api_hash: bool
+    has_bot_token: bool
+    port: u16
+    data_dir: str
+    temp_dir: str
+    cache_bytes: u64
+    default_data_dir: str
+    default_temp_dir: str
+}
+
+@derive(Eq, Show, std.Json)
+struct WebCacheClearResp {
+    freed: u64
+    cache_bytes: u64
+}
+
+@derive(Eq, Show, std.Json)
+struct WebPreviewResp {
+    path: str
+}
+
+@derive(Eq, Show, std.Json)
+struct WebSettingsSaveReq {
+    channel_id: str
+    api_id: i64
+    api_hash: str = ""
+    bot_token: str = ""
+    port: u16 = 0
+    data_dir: str = ""
+    temp_dir: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+struct WebWatchTargetJson {
+    path: str
+    enabled: bool
+}
+
+@derive(Eq, Show, std.Json)
+struct WebWatchJson {
+    enabled: bool
+    targets: Vec<WebWatchTargetJson>
+    daemon_state: str
+    service_state: str
+    uploaded_count: u64
+    last_error: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+struct WebWatchPostReq {
+    action: str
+    path: str = ""
+    enabled: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+struct WebServiceReq {
+    action: str
+}
+
+@derive(Eq, Show, std.Json)
+struct WebPickReq {
+    kind: str
+    initial_dir: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+struct WebPickResp {
+    paths: Vec<str>
+}
+
+priv struct WebOpEntry {
+    id: str
+    kind: str
+    pid: u32
+    report_path: str
+}
+
+/// Shared mutable state for the loopback TGCloud Web UI server.
+pub struct WebState {
+    pub token: str
+    pub port: u16
+    pub home_dir: str
+    pub last_ping_ms: u64 = 0
+    pub seen_ping: bool = false
+    pub quit_requested: bool = false
+    pub stream_pid: Option<u32> = .None
+    pub next_op: u64 = 1
+    priv ops: Vec<WebOpEntry> = []
+}
+
+/// Creates a fresh `WebState` bound to `port` with session `token`.
+pub fn WebState.new(token: str, port: u16, home_dir: str) -> WebState {
+    WebState { token: token.clone(), port, home_dir: home_dir.clone() }
+}
+
+priv fn json_err(status: u16, msg: str) -> http.Response {
+    http.Response.json<WebErrorBody>(status, WebErrorBody { error: msg.clone() })
+}
+
+priv fn security_headers(move resp: http.Response) -> http.Response {
+    resp.with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "no-store")
+        .with_header("Referrer-Policy", "no-referrer")
+}
+
+priv fn parse_query_param(raw_query: [u8], key: str) -> Option<str> {
+    if raw_query.len == 0 {
+        return .None
+    }
+    let q = std.text.from_utf8_lossy(raw_query)
+    for part in q.split("&") {
+        let owned_part = part.clone()
+        let eq_opt: Option<u64> = (try owned_part.find("=")).ok()
+        let (k, v): (str, str) = match eq_opt {
+            .Some(idx) => {
+                let key_s = owned_part[0..idx].clone()
+                let val_s = owned_part[(idx + 1)..].clone()
+                (key_s, val_s)
+            }
+            .None => (owned_part, "")
+        }
+        if k == key {
+            let decoded = ""
+            std.enc.push_percent_decode_form_lossy(mut decoded, v)
+            return .Some(decoded)
+        }
+    }
+    .None
+}
+
+priv fn is_allowed_host_or_origin(value: str, port: u16, is_origin: bool) -> bool {
+    let v = ascii_lower_str(value.trim())
+    if is_origin {
+        v == "http://127.0.0.1:$port" || v == "http://localhost:$port"
+    } else {
+        v == "127.0.0.1:$port" || v == "localhost:$port"
+    }
+}
+
+priv fn constant_time_eq(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..ab.len {
+        diff = diff | (ab[i] ^ bb[i])
+    }
+    diff == 0
+}
+
+priv fn authorize_web_request(req: http.Request, expected_token: str, port: u16, allow_query_token: bool) -> Option<http.Response> {
+    if port > 0 {
+        if req.header("host") is .Some(host) && !host.trim().is_empty() {
+            if !is_allowed_host_or_origin(host, port, false) {
+                return .Some(json_err(403, "Disallowed Host header"))
+            }
+        }
+        if req.header("origin") is .Some(origin) && !origin.trim().is_empty() {
+            if !is_allowed_host_or_origin(origin, port, true) {
+                return .Some(json_err(403, "Disallowed Origin header"))
+            }
+        }
+    }
+    let presented = match req.header("x-tgcloud-token") {
+        .Some(t) => t
+        .None => if allow_query_token {
+            parse_query_param(req.query(), "t") ?? ""
+        } else {
+            ""
+        }
+    }
+    if expected_token.is_empty() || !constant_time_eq(presented, expected_token) {
+        return .Some(json_err(401, "Missing or invalid session token"))
+    }
+    .None
+}
+
+priv fn file_cat_str(cat: FileCategory) -> str {
+    match cat {
+        .Dir => "dir"
+        .Image => "image"
+        .Video => "video"
+        .Audio => "audio"
+        .Pdf => "pdf"
+        .Archive => "archive"
+        .Code => "code"
+        .Document => "document"
+        .Other => "other"
+    }
+}
+
+priv fn parse_sort_field(s: str) -> SortField {
+    match ascii_lower_str(s.trim()) {
+        "size" => .Size
+        "modified" => .Modified
+        _ => .Name
+    }
+}
+
+priv fn parse_vault_cat(s: str) -> VaultCategory {
+    match ascii_lower_str(s.trim()) {
+        "images" => .Images
+        "videos" => .Videos
+        "documents" => .Documents
+        "audio" => .Audio
+        "archives" => .Archives
+        "other" => .Other
+        "cloud_only" => .CloudOnly
+        _ => .All
+    }
+}
+
+priv fn load_jobs_vec(state_file: str) -> Vec<BackupJob> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<BackupJob> = []
+    if state_file.is_empty() {
+        return out
+    }
+    let store = (try BackupStore.open(state_file)).ok()
+    if store is .Some(st) {
+        for j in st.jobs_view() {
+            out.push(j.clone())
+        }
+    }
+    out
+}
+
+priv fn find_completed_job_with_id(jobs: [BackupJob], path: str) -> Option<BackupJob> {
+    let n = jobs.len
+    if n == 0 {
+        return .None
+    }
+    for offset in 0..n {
+        let j = jobs[n - 1 - offset]
+        if j.source_path == path && j.status is .Completed {
+            return .Some(j.clone())
+        }
+    }
+    .None
+}
+
+priv fn load_web_cfg_and_dirs() -> (Option<AppConfig>, str, str, str) needs { std.sys.Fs, std.sys.Env } {
+    let cfg_opt = (try load_app_config(.Some("config.toml"), .Some(".env"))).ok()
+    if cfg_opt is .Some(cfg) {
+        let dd = cfg.server.data_dir.clone()
+        let td = cfg.server.temp_dir.clone()
+        let sf = cfg.state_file.clone()
+        return (.Some(cfg), dd, td, sf)
+    }
+    let dd = std.sys.Env.var_non_empty("TGCLOUD_DATA_DIR") ?? default_data_root()
+    let td = std.sys.Env.var_non_empty("TGCLOUD_TEMP_DIR") ?? default_temp_root()
+    let sf = std.sys.Env.var_non_empty("TGCLOUD_STATE_FILE") ?? std.path.join(dd, "backup-jobs.json")
+    (.None, dd, td, sf)
+}
+
+priv fn entry_to_json(e: BrowserEntry, jobs: [BackupJob]) -> WebEntryJson {
+    let (sb, mid, fcnt): (str, i64, u64) = match e.sync_badge {
+        .Synced { msg_id } => ("synced", msg_id, 0u64)
+        .CloudOnly { msg_id } => ("cloud_only", msg_id, 0u64)
+        .Changed => ("changed", 0i64, 0u64)
+        .Queued => ("queued", 0i64, 0u64)
+        .RetryPending => ("retry_pending", 0i64, 0u64)
+        .Failed => ("failed", 0i64, 0u64)
+        .FolderSynced { count } => ("folder_synced", 0i64, count)
+        .Local => ("local", 0i64, 0u64)
+    }
+    let has_bak = if e.is_dir {
+        false
+    } else if find_completed_job_with_id(jobs, e.path) is .Some(j) {
+        j.telegram_file_id is .Some(_)
+    } else {
+        false
+    }
+    WebEntryJson {
+        path: e.path.clone()
+        name: e.name.clone()
+        is_dir: e.is_dir
+        category: file_cat_str(e.category)
+        size: e.size
+        modified_ns: e.modified_ns
+        sync_badge: sb
+        msg_id: mid
+        folder_count: fcnt
+        has_backup: has_bak
+    }
+}
+
+priv fn service_state_key(st: ServiceState) -> str {
+    match st {
+        .Active => "active"
+        .Inactive => "inactive"
+        .NotInstalled => "not_installed"
+        .Unavailable => "unavailable"
+    }
+}
+
+priv fn job_status_label(st: JobStatus) -> str {
+    match st {
+        .Queued => "Queued"
+        .Running => "Running"
+        .RetryPending => "RetryPending"
+        .Completed => "Completed"
+        .Failed => "Failed"
+    }
+}
+
+priv fn spawn_self_detached(args: [str]) -> Result<u32, str> needs { std.sys.Process } {
+    let self_exe = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to locate tgcloud executable: $kind")
+    }
+    let owned: Vec<str> = []
+    for a in args {
+        owned.push(a.clone())
+    }
+    let cmd = std.sys.Command {
+        program: self_exe
+        args: owned
+        cwd: ""
+        env: .None
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0
+        raw_win_args: .None
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: false
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to launch background task: $kind")
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => .Ok(pid)
+        .Err(err) => {
+            let std.sys.IoDetachError { child: failed_child, error } = move err
+            std.sys.IoChild.abort(move failed_child)
+            .Err("failed to detach background task: ${error.kind}")
+        }
+    }
+}
+
+priv fn web_pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0 {
+        return false
+    }
+    if std.os.target() is .Windows {
+        return true
+    }
+    std.sys.Process.kill(pid.to_u64(), 0) catch {
+        std.os.Errno { code } => return code != std.os.ESRCH
+    }
+    true
+}
+
+priv fn is_file_allowed(path: str, home_dir: str, temp_dir: str, jobs: [BackupJob]) -> bool needs { std.sys.Fs } {
+    let resolved = (try std.sys.Fs.resolve(path)).ok()
+    let .Some(real) = resolved else { return false }
+    if !home_dir.trim().is_empty() && is_path_inside(real, home_dir) {
+        return true
+    }
+    if !temp_dir.trim().is_empty() {
+        let pv_dir = std.path.join(temp_dir, "preview-cache")
+        if is_path_inside(real, pv_dir) {
+            return true
+        }
+    }
+    for j in jobs {
+        if j.status is .Completed && j.source_path == real {
+            return true
+        }
+    }
+    false
+}
+
+priv fn handle_web_file(req: http.Request, home_dir: str, temp_dir: str, state_file: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let path_opt = parse_query_param(req.query(), "path")
+    let .Some(path) = path_opt else { return json_err(400, "Missing path parameter") }
+    let jobs = load_jobs_vec(state_file)
+    if !is_file_allowed(path, home_dir, temp_dir, jobs.view_of()) {
+        return json_err(403, "Path is outside allowed locations")
+    }
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return json_err(404, "File not found")
+    }
+    if !(st.kind is .File) {
+        return json_err(400, "Not a regular file")
+    }
+    let total = st.len
+    let mime = infer_mime_type(path)
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { .. } => return json_err(404, "Cannot open file")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let range_hdr = req.header("range")
+    let (start, end, status): (u64, u64, u16) = if range_hdr is .Some(rv) {
+        match parse_range_header(rv, total) {
+            .Ok(r) => {
+                let capped_end = if r.end - r.start + 1 > WEB_FILE_CHUNK_MAX {
+                    r.start + WEB_FILE_CHUNK_MAX - 1
+                } else {
+                    r.end
+                }
+                (r.start, capped_end, 206u16)
+            }
+            .Err(_) => {
+                return http.Response.empty(416)
+                    .with_header("Content-Range", "bytes */$total")
+            }
+        }
+    } else if total == 0 {
+        return http.Response.bytes(200, [])
+            .with_content_type(mime)
+            .with_header("Accept-Ranges", "bytes")
+    } else if total > WEB_FILE_CHUNK_MAX {
+        (0u64, WEB_FILE_CHUNK_MAX - 1, 206u16)
+    } else {
+        (0u64, total - 1, 200u16)
+    }
+
+    let len = end - start + 1
+    let buf = std.bytes.Bytes.with_capacity(len)
+    let got = std.sys.Fs.read_at(fd, start, len, mut buf) catch {
+        std.sys.IoError { .. } => return json_err(500, "Failed to read file")
+    }
+    let out: Vec<u8> = []
+    for b in buf.view_of()[0..got] {
+        out.push(b)
+    }
+    let resp = http.Response.bytes(status, out)
+        .with_content_type(mime)
+        .with_header("Accept-Ranges", "bytes")
+    if status == 206 {
+        let actual_end = if got > 0 { start + got - 1 } else { start }
+        resp.with_header("Content-Range", "bytes $start-$actual_end/$total")
+    } else {
+        resp
+    }
+}
+
+priv fn run_ffmpeg_jpeg_thumb(move args: Vec<str>) -> Result<Vec<u8>, str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "ffmpeg"
+        args: move args
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 10_000_000_000
+        raw_win_args: .None
+    }
+    let out = std.sys.run_bytes(cmd, WEB_THUMB_MAX_BYTES) catch {
+        std.sys.IoError { kind, .. } => return .Err("ffmpeg unavailable: $kind")
+    }
+    if out.stdout.len() == 0 {
+        return .Err("ffmpeg produced no thumbnail")
+    }
+    let bytes: Vec<u8> = []
+    for b in out.stdout.view_of() {
+        bytes.push(b)
+    }
+    .Ok(move bytes)
+}
+
+priv fn thumb_response(move bytes: Vec<u8>) -> http.Response {
+    http.Response.bytes(200, move bytes)
+        .with_content_type("image/jpeg")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cache-Control", "private, max-age=86400")
+}
+
+priv fn handle_web_thumb(req: http.Request, home_dir: str, temp_dir: str, state_file: str) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path_opt = parse_query_param(req.query(), "path")
+    let .Some(path) = path_opt else { return security_headers(json_err(400, "Missing path parameter")) }
+    let jobs = load_jobs_vec(state_file)
+    if !is_file_allowed(path, home_dir, temp_dir, jobs.view_of()) {
+        return security_headers(json_err(403, "Path is outside allowed locations"))
+    }
+    let resolved = (try std.sys.Fs.resolve(path)).ok()
+    let .Some(real) = resolved else { return security_headers(json_err(404, "File not found")) }
+    let st = std.sys.Fs.stat(real) catch {
+        std.sys.IoError { .. } => return security_headers(json_err(404, "File not found"))
+    }
+    if !(st.kind is .File) {
+        return security_headers(json_err(400, "Not a regular file"))
+    }
+    let cat = classify_file_category(real, false)
+    let is_video = match cat {
+        .Video => true
+        .Image => false
+        _ => return security_headers(json_err(400, "Thumbnails supported only for images and videos"))
+    }
+
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(std.bytes.of_str("$real|${st.len}|${st.modified.ns}"))
+    let key = std.enc.hex_32(hasher.finish())
+    let cache_dir = std.path.join(temp_dir, "thumb-cache")
+    let cache_path = std.path.join(cache_dir, "$key.jpg")
+
+    if (try std.sys.Fs.exists(cache_path)).ok() ?? false {
+        let cached = std.sys.Fs.read(cache_path) catch {
+            std.sys.IoError { .. } => return security_headers(json_err(500, "Failed to read cached thumbnail"))
+        }
+        if cached.len() > 0 && cached.len() <= WEB_THUMB_MAX_BYTES {
+            let out: Vec<u8> = []
+            for b in cached.view_of() {
+                out.push(b)
+            }
+            return thumb_response(move out)
+        }
+    }
+
+    let generated: Result<Vec<u8>, str> = if is_video {
+        let first = run_ffmpeg_jpeg_thumb(["-v", "error", "-ss", "00:00:01", "-i", real.clone(), "-frames:v", "1", "-vf", "scale=320:320:force_original_aspect_ratio=decrease", "-q:v", "5", "-f", "mjpeg", "pipe:1"])
+        match first {
+            .Ok(bs) => .Ok(move bs)
+            .Err(_) => run_ffmpeg_jpeg_thumb(["-v", "error", "-i", real.clone(), "-frames:v", "1", "-vf", "scale=320:320:force_original_aspect_ratio=decrease", "-q:v", "5", "-f", "mjpeg", "pipe:1"])
+        }
+    } else {
+        run_ffmpeg_jpeg_thumb(["-v", "error", "-i", real.clone(), "-frames:v", "1", "-vf", "scale=320:320:force_original_aspect_ratio=decrease", "-q:v", "5", "-f", "mjpeg", "pipe:1"])
+    }
+    let bytes = match generated {
+        .Ok(bs) => bs
+        .Err(err) => return security_headers(json_err(500, err))
+    }
+
+    if (try std.sys.Fs.make_dir_all(cache_dir)).is_ok() {
+        let tmp_path = "$cache_path.tmp-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        if (try std.sys.Fs.write(tmp_path, bytes)).is_ok() {
+            if (try std.sys.Fs.rename(tmp_path, cache_path)).is_err() {
+                let _ = try std.sys.Fs.remove(tmp_path)
+            }
+        }
+    }
+    thumb_response(move bytes)
+}
+
+priv fn load_partial_settings_json() -> WebSettingsJson needs { std.sys.Fs, std.sys.Env } {
+    let (cfg_opt, dd, td, _) = load_web_cfg_and_dirs()
+    if cfg_opt is .Some(cfg) {
+        let cb = measure_dir_bytes(cfg.server.temp_dir, 6)
+        return WebSettingsJson {
+            channel_id: cfg.channel_id
+            api_id: cfg.server.api_id
+            has_api_hash: !cfg.server.api_hash.expose().is_empty()
+            has_bot_token: !cfg.bot_token.expose().is_empty()
+            port: cfg.server.port
+            data_dir: cfg.server.data_dir
+            temp_dir: cfg.server.temp_dir
+            cache_bytes: cb
+            default_data_dir: default_data_root()
+            default_temp_dir: default_temp_root()
+        }
+    }
+    let api_id_s = std.sys.Env.var_non_empty("TELEGRAM_API_ID") ?? "0"
+    let api_id = (try std.num.parse_i64(api_id_s)).ok() ?? 0
+    let channel_id = std.sys.Env.var_non_empty("TGCLOUD_CHANNEL_ID") ?? ""
+    let has_hash = !(std.sys.Env.var_non_empty("TELEGRAM_API_HASH") ?? "").is_empty()
+    let has_tok = !(std.sys.Env.var_non_empty("TGCLOUD_BOT_TOKEN") ?? "").is_empty()
+    let port_s = std.sys.Env.var_non_empty("TGCLOUD_PORT") ?? "0"
+    let port = ((try std.num.parse_u64(port_s)).ok() ?? 0).to_u16()
+    let user_cfg = default_config_path()
+    let snap_opt = (try config.Loader.new().with_toml_file(user_cfg, true).with_toml_file("config.toml", true).with_dotenv_file(".env", true).finish()).ok()
+    if snap_opt is .Some(snap) {
+        if channel_id.is_empty() {
+            if snap.get_str("TGCLOUD_CHANNEL_ID") is .Some(v) { channel_id = v.trim() }
+        }
+        if api_id == 0 {
+            if snap.get_str("TELEGRAM_API_ID") is .Some(v) {
+                api_id = (try std.num.parse_i64(v.trim())).ok() ?? 0
+            }
+        }
+        if !has_hash {
+            if snap.get_str("TELEGRAM_API_HASH") is .Some(v) && !v.trim().is_empty() { has_hash = true }
+        }
+        if !has_tok {
+            if snap.get_str("TGCLOUD_BOT_TOKEN") is .Some(v) && !v.trim().is_empty() { has_tok = true }
+        }
+    }
+    let cb = measure_dir_bytes(td, 6)
+    WebSettingsJson {
+        channel_id
+        api_id
+        has_api_hash: has_hash
+        has_bot_token: has_tok
+        port
+        data_dir: dd
+        temp_dir: td
+        cache_bytes: cb
+        default_data_dir: default_data_root()
+        default_temp_dir: default_temp_root()
+    }
+}
+
+priv fn build_watch_json(data_dir: str) -> WebWatchJson needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let wcfg = load_auto_backup_config(default_watch_config_path())
+    let st = read_watch_daemon_status(data_dir)
+    let svc = query_systemd_service_state()
+    let targets: Vec<WebWatchTargetJson> = []
+    for t in wcfg.targets {
+        targets.push(WebWatchTargetJson { path: t.path.clone(), enabled: t.enabled })
+    }
+    WebWatchJson {
+        enabled: wcfg.enabled
+        targets
+        daemon_state: st.state
+        service_state: service_state_key(svc)
+        uploaded_count: st.uploaded_count
+        last_error: st.last_error
+    }
+}
+
+priv fn handle_web_request(
+    st_shared: std.sync.Shared<std.sync.Mutex<WebState>>,
+    mut req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if http.unmatched_response(req) is .Some(ans) {
+        return security_headers(ans)
+    }
+    let rid = req.route_id
+    // Route 0: unauthenticated self-contained SPA shell.
+    if rid == 0 {
+        return security_headers(
+            http.Response.text(200, web_index_html())
+                .with_content_type("text/html; charset=utf-8")
+        )
+    }
+
+    let (token, port, home_dir) = std.sync.Shared.with_mutex(st_shared) { st =>
+        (st.token.clone(), st.port, st.home_dir.clone())
+    }
+    let allow_q = rid == 8 || rid == 23 // /api/file and /api/thumb allow ?t= for <img>/<video>/<iframe>
+    if authorize_web_request(req, token, port, allow_q) is .Some(denied) {
+        return security_headers(denied)
+    }
+
+    let (_, data_dir, temp_dir, state_file) = load_web_cfg_and_dirs()
+    if rid == 23 {
+        return handle_web_thumb(req, home_dir, temp_dir, state_file)
+    }
+
+    let resp: http.Response = match rid {
+        // 1: GET /api/ping
+        1 => {
+            let now_ms = std.sys.Clock.now() / 1_000_000
+            std.sync.Shared.with_mutex(st_shared) { mut st =>
+                st.last_ping_ms = now_ms
+                st.seen_ping = true
+            }
+            http.Response.json<WebOkBody>(200, WebOkBody {})
+        }
+        // 2: POST /api/quit
+        2 => {
+            let spid = std.sync.Shared.with_mutex(st_shared) { mut st =>
+                st.quit_requested = true
+                let p = st.stream_pid
+                st.stream_pid = .None
+                p
+            }
+            terminate_pid_quiet(spid)
+            http.Response.json<WebOkBody>(200, WebOkBody { message: "shutting down" })
+        }
+        // 3: GET /api/state
+        3 => {
+            let bin_ok = (try resolve_server_binary(.None)).ok() is .Some(_)
+            let (cfg_opt, dd, _, sf) = load_web_cfg_and_dirs()
+            let jobs = load_jobs_vec(sf)
+            let sum = WebSummaryJson { queued: 0, running: 0, retry_pending: 0, completed: 0, failed: 0 }
+            for j in jobs {
+                match j.status {
+                    .Queued => sum.queued += 1
+                    .Running => sum.running += 1
+                    .RetryPending => sum.retry_pending += 1
+                    .Completed => sum.completed += 1
+                    .Failed => sum.failed += 1
+                }
+            }
+            let places: Vec<WebPlaceJson> = []
+            for p in detect_quick_places() {
+                places.push(WebPlaceJson { id: p.id.clone(), label: p.label.clone(), path: p.path.clone(), is_vault: p.is_vault })
+            }
+            let wcfg = load_auto_backup_config(default_watch_config_path())
+            let wst = read_watch_daemon_status(dd)
+            let wpaths: Vec<str> = []
+            for t in wcfg.targets {
+                if t.enabled {
+                    wpaths.push(t.path.clone())
+                }
+            }
+            http.Response.json<WebStateJson>(200, WebStateJson {
+                configured: cfg_opt is .Some(_)
+                binary_ok: bin_ok
+                home_dir: home_dir.clone()
+                places
+                summary: sum
+                backed_up_bytes: total_completed_bytes(jobs.view_of())
+                watch_enabled: wcfg.enabled
+                watch_state: wst.state
+                watch_targets: wcfg.targets.len()
+                watched_paths: wpaths
+            })
+        }
+        // 4: GET /api/browse
+        4 => {
+            let dir = parse_query_param(req.query(), "path") ?? home_dir.clone()
+            let hidden = (parse_query_param(req.query(), "hidden") ?? "0") == "1"
+            let q = parse_query_param(req.query(), "q") ?? ""
+            let sort = parse_sort_field(parse_query_param(req.query(), "sort") ?? "name")
+            let asc = (parse_query_param(req.query(), "asc") ?? "1") != "0"
+            let jobs = load_jobs_vec(state_file)
+            match list_directory(dir, hidden, q, sort, asc, jobs.view_of()) {
+                .Ok(list) => {
+                    let crumbs: Vec<WebCrumbJson> = []
+                    for c in build_breadcrumbs(dir, home_dir) {
+                        crumbs.push(WebCrumbJson { label: c.label.clone(), path: c.path.clone() })
+                    }
+                    let items: Vec<WebEntryJson> = []
+                    for e in list {
+                        items.push(entry_to_json(e, jobs.view_of()))
+                    }
+                    http.Response.json<WebBrowseJson>(200, WebBrowseJson { path: dir, breadcrumbs: crumbs, entries: items })
+                }
+                .Err(err) => json_err(400, err)
+            }
+        }
+        // 5: GET /api/vault
+        5 => {
+            let cat = parse_vault_cat(parse_query_param(req.query(), "cat") ?? "all")
+            let q = parse_query_param(req.query(), "q") ?? ""
+            let sort = parse_sort_field(parse_query_param(req.query(), "sort") ?? "name")
+            let asc = (parse_query_param(req.query(), "asc") ?? "1") != "0"
+            let offset = (try std.num.parse_u64(parse_query_param(req.query(), "offset") ?? "0")).ok() ?? 0
+            let limit_raw = (try std.num.parse_u64(parse_query_param(req.query(), "limit") ?? "100")).ok() ?? 100
+            let limit = if limit_raw == 0 { 100u64 } else if limit_raw > 500 { 500u64 } else { limit_raw }
+            let jobs = load_jobs_vec(state_file)
+            let (filtered, vst) = list_vault_entries_filtered(q, cat, sort, asc, jobs.view_of())
+            let total = filtered.len()
+            let start = if offset >= total { total } else { offset }
+            let end = std.num.min<u64>(total, start + limit)
+            let items: Vec<WebEntryJson> = []
+            for i in start..end {
+                items.push(entry_to_json(filtered[i], jobs.view_of()))
+            }
+            let stats_json = WebVaultStatsJson {
+                total_count: vst.total_count
+                total_bytes: vst.total_bytes
+                images_count: vst.images_count
+                images_bytes: vst.images_bytes
+                videos_count: vst.videos_count
+                videos_bytes: vst.videos_bytes
+                documents_count: vst.documents_count
+                documents_bytes: vst.documents_bytes
+                audio_count: vst.audio_count
+                audio_bytes: vst.audio_bytes
+                archives_count: vst.archives_count
+                archives_bytes: vst.archives_bytes
+                other_count: vst.other_count
+                other_bytes: vst.other_bytes
+                cloud_only_count: vst.cloud_only_count
+                cloud_only_bytes: vst.cloud_only_bytes
+            }
+            http.Response.json<WebVaultJson>(200, WebVaultJson { entries: items, stats: stats_json, total })
+        }
+        // 6: GET /api/jobs
+        6 => {
+            let jobs = load_jobs_vec(state_file)
+            let out: Vec<WebJobJson> = []
+            let n = jobs.len()
+            for off in 0..n {
+                let j = jobs[n - 1 - off]
+                out.push(WebJobJson {
+                    id: j.id.clone()
+                    file_name: j.file_name.clone()
+                    file_size: j.file_size
+                    status: job_status_label(j.status)
+                    attempt_count: j.attempt_count
+                    telegram_message_id: j.telegram_message_id
+                    last_error: j.last_error.clone()
+                })
+            }
+            http.Response.json<WebJobsJson>(200, WebJobsJson { jobs: out })
+        }
+        // 7: POST /api/backup
+        7 => {
+            let body = req.json<WebPathsReq>() catch {
+                http.Answered { answer } => return security_headers(answer)
+            }
+            let (cfg_opt, _, _, sf) = load_web_cfg_and_dirs()
+            let .Some(cfg) = cfg_opt else { return security_headers(json_err(400, "Configure Telegram credentials in Settings first.")) }
+            let store = BackupStore.open(sf) catch {
+                err => return security_headers(json_err(500, "Job store error: $err"))
+            }
+            if body.pending_only {
+                let due = store.due_job_ids(std.sys.Clock.now())
+                if due.len() == 0 {
+                    return security_headers(json_err(400, "No pending uploads to send."))
+                }
+                let pid = match spawn_self_detached(["backup", "--pending"]) {
+                    .Ok(p) => p
+                    .Err(e) => return security_headers(json_err(500, e))
+                }
+                let op_id = std.sync.Shared.with_mutex(st_shared) { mut st =>
+                    let oid = "op-${st.next_op}"
+                    st.next_op += 1
+                    st.ops.push(WebOpEntry { id: oid.clone(), kind: "backup", pid, report_path: "" })
+                    oid
+                }
+                return http.Response.json<WebBackupResp>(200, WebBackupResp { queued: due.len(), op_id })
+            }
+            let local: Vec<str> = []
+            for p in body.paths {
+                if (try std.sys.Fs.exists(p)).ok() ?? false {
+                    local.push(p.clone())
+                }
+            }
+            let expanded = expand_selection_to_files(local.view_of(), 500, 8)
+            if expanded.len() == 0 {
+                return security_headers(json_err(400, "No local files selected to back up."))
+            }
+            let queued: u64 = 0
+            for fp in expanded {
+                let _ = store.enqueue_file(cfg.channel_id, fp) catch {
+                    _ => continue
+                }
+                queued += 1
+            }
+            let pid = match spawn_self_detached(["backup", "--pending"]) {
+                .Ok(p) => p
+                .Err(e) => return security_headers(json_err(500, e))
+            }
+            let op_id = std.sync.Shared.with_mutex(st_shared) { mut st =>
+                let oid = "op-${st.next_op}"
+                st.next_op += 1
+                st.ops.push(WebOpEntry { id: oid.clone(), kind: "backup", pid, report_path: "" })
+                oid
+            }
+            http.Response.json<WebBackupResp>(200, WebBackupResp { queued, op_id })
+        }
+        // 8: GET /api/file
+        8 => handle_web_file(req, home_dir, temp_dir, state_file)
+        // 9: POST /api/restore
+        9 => {
+            let body = req.json<WebPathsReq>() catch {
+                http.Answered { answer } => return security_headers(answer)
+            }
+            let (cfg_opt, _, td, sf) = load_web_cfg_and_dirs()
+            let .Some(_) = cfg_opt else { return security_headers(json_err(400, "Configure Telegram credentials in Settings first.")) }
+            let jobs = load_jobs_vec(sf)
+            let items: Vec<RestoreItem> = []
+            let reserved: Vec<str> = []
+            let fixed_dir: Option<str> = match body.dest {
+                .Some(d) => if d.trim().is_empty() { .None } else { .Some(d.trim()) }
+                .None => .None
+            }
+            for p in body.paths {
+                let .Some(job) = find_completed_job_with_id(jobs.view_of(), p) else { continue }
+                let .Some(remote_id) = job.telegram_file_id else { continue }
+                let tdir = match fixed_dir {
+                    .Some(d) => d.clone()
+                    .None => parent_dir_of(job.source_path) ?? home_dir.clone()
+                }
+                let dest = resolve_unique_restore_destination(tdir, job.file_name, mut reserved)
+                items.push(RestoreItem {
+                    file_id: remote_id
+                    dest_path: dest
+                    sha256_hex: job.sha256_hex.clone()
+                    file_name: job.file_name.clone()
+                })
+            }
+            if items.len() == 0 {
+                return security_headers(json_err(400, "No restorable backed-up files selected."))
+            }
+            let _ = try std.sys.Fs.make_dir_all(td)
+            let stamp = "${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+            let manifest_path = std.path.join(td, "web-restore-$stamp.json")
+            let report_path = std.path.join(td, "web-restore-report-$stamp.json")
+            let count = items.len()
+            let manifest = RestoreManifest { items }
+            std.sys.Fs.write(manifest_path, std.bytes.of_str(std.json.encode(manifest))) catch {
+                std.sys.IoError { kind, .. } => return security_headers(json_err(500, "Failed to write restore manifest: $kind"))
+            }
+            let pid = match spawn_self_detached(["restore-batch", "--manifest", manifest_path, "--report", report_path.clone()]) {
+                .Ok(p) => p
+                .Err(e) => return security_headers(json_err(500, e))
+            }
+            let op_id = std.sync.Shared.with_mutex(st_shared) { mut st =>
+                let oid = "op-${st.next_op}"
+                st.next_op += 1
+                st.ops.push(WebOpEntry { id: oid.clone(), kind: "restore", pid, report_path })
+                oid
+            }
+            http.Response.json<WebRestoreResp>(200, WebRestoreResp { count, op_id })
+        }
+        // 10: GET /api/op
+        10 => {
+            let oid = parse_query_param(req.query(), "id") ?? ""
+            let entry_opt: Option<(str, u32, str)> = std.sync.Shared.with_mutex(st_shared) { st =>
+                for op in st.ops {
+                    if op.id == oid {
+                        break .Some((op.kind.clone(), op.pid, op.report_path.clone()))
+                    }
+                } else {
+                    .None
+                }
+            }
+            let .Some((kind, pid, report_path)) = entry_opt else {
+                return security_headers(json_err(404, "Operation not found"))
+            }
+            if !report_path.is_empty() && ((try std.sys.Fs.exists(report_path)).ok() ?? false) {
+                let raw = (try std.sys.Fs.read_text(report_path)).ok() ?? ""
+                let rep = std.json.decode<RestoreBatchReport>(raw) catch {
+                    std.json.Bad { .. } => RestoreBatchReport { restored: 0, failed: 1, last_error: .Some("invalid report") }
+                }
+                http.Response.json<WebOpJson>(200, WebOpJson {
+                    done: true
+                    kind
+                    ok: rep.failed == 0
+                    restored: rep.restored
+                    failed: rep.failed
+                    error: rep.last_error ?? ""
+                })
+            } else if !web_pid_alive(pid) {
+                let done_msg = if kind == "backup" { "Backup finished." } else { "Operation finished." }
+                http.Response.json<WebOpJson>(200, WebOpJson {
+                    done: true
+                    kind
+                    ok: true
+                    message: done_msg
+                })
+            } else {
+                http.Response.json<WebOpJson>(200, WebOpJson { done: false, kind })
+            }
+        }
+        // 11: POST /api/stream
+        11 => {
+            let body = req.json<WebPathReq>() catch {
+                http.Answered { answer } => return security_headers(answer)
+            }
+            let (cfg_opt, _, _, sf) = load_web_cfg_and_dirs()
+            let .Some(cfg) = cfg_opt else { return security_headers(json_err(400, "Configure Telegram credentials first.")) }
+            let jobs = load_jobs_vec(sf)
+            let .Some(job) = find_completed_job_with_id(jobs.view_of(), body.path) else {
+                return security_headers(json_err(404, "No completed backup found for file"))
+            }
+            let .Some(remote_id) = job.telegram_file_id else {
+                return security_headers(json_err(400, "Backup has no Telegram file_id"))
+            }
+            let old_pid = std.sync.Shared.with_mutex(st_shared) { mut st =>
+                let p = st.stream_pid
+                st.stream_pid = .None
+                p
+            }
+            terminate_pid_quiet(old_pid)
+            match start_stream_server_detached(cfg, remote_id, job.file_name, job.file_size, 0, 25_000) {
+                .Ok((pid, url)) => {
+                    std.sync.Shared.with_mutex(st_shared) { mut st =>
+                        st.stream_pid = .Some(pid)
+                    }
+                    http.Response.json<WebStreamResp>(200, WebStreamResp { url })
+                }
+                .Err(err) => json_err(500, err)
+            }
+        }
+        // 12: POST /api/stream/stop
+        12 => {
+            let old_pid = std.sync.Shared.with_mutex(st_shared) { mut st =>
+                let p = st.stream_pid
+                st.stream_pid = .None
+                p
+            }
+            terminate_pid_quiet(old_pid)
+            http.Response.json<WebOkBody>(200, WebOkBody {})
+        }
+        // 13: GET /api/settings
+        13 => http.Response.json<WebSettingsJson>(200, load_partial_settings_json())
+        // 14: POST /api/settings
+        14 => {
+            let body = req.json<WebSettingsSaveReq>() catch {
+                http.Answered { answer } => return security_headers(answer)
+            }
+            let (existing_opt, def_dd, def_td, _) = load_web_cfg_and_dirs()
+            let (prev_hash, prev_tok) = match existing_opt {
+                .Some(ec) => (ec.server.api_hash, ec.bot_token)
+                .None => (std.Redacted.new(""), std.Redacted.new(""))
+            }
+            let final_hash = if !body.api_hash.trim().is_empty() { std.Redacted.new(body.api_hash.trim()) } else { prev_hash }
+            let final_tok = if !body.bot_token.trim().is_empty() { std.Redacted.new(body.bot_token.trim()) } else { prev_tok }
+            let dd = if body.data_dir.trim().is_empty() { def_dd } else { body.data_dir.trim() }
+            let td = if body.temp_dir.trim().is_empty() { def_td } else { body.temp_dir.trim() }
+            if is_unsafe_temp_dir(td, home_dir) {
+                return security_headers(json_err(400, "Invalid cache folder: choose a dedicated subfolder."))
+            }
+            let new_cfg = AppConfig {
+                server: ServerConfig {
+                    api_id: body.api_id
+                    api_hash: final_hash
+                    bind_host: LOOPBACK_HOST.clone()
+                    port: body.port
+                    data_dir: dd.clone()
+                    temp_dir: td
+                }
+                bot_token: final_tok
+                channel_id: body.channel_id.trim()
+                state_file: std.path.join(dd, "backup-jobs.json")
+            }
+            new_cfg.validate() catch {
+                err => return security_headers(json_err(400, format_config_error(err)))
+            }
+            save_user_config(default_config_path(), new_cfg) catch {
+                err => return security_headers(json_err(500, format_config_error(err)))
+            }
+            http.Response.json<WebSettingsJson>(200, load_partial_settings_json())
+        }
+        // 15: POST /api/verify
+        15 => {
+            let self_exe = std.sys.Process.self_path() catch {
+                std.sys.IoError { kind, .. } => return security_headers(json_err(500, "Cannot locate executable: $kind"))
+            }
+            let cmd = std.sys.Command {
+                program: self_exe
+                args: ["verify"]
+                cwd: ""
+                env: .None
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 30_000_000_000
+                raw_win_args: .None
+            }
+            let (cfg_opt, _, _, _) = load_web_cfg_and_dirs()
+            let secrets: Vec<str> = match cfg_opt {
+                .Some(c) => [c.server.api_hash.expose().to_owned(), c.bot_token.expose().to_owned()]
+                .None => []
+            }
+            let out = std.sys.Process.run(cmd) catch {
+                std.sys.Nonzero { output } => {
+                    let msg = redact_secrets(output.stderr.trim(), secrets.view_of())
+                    return security_headers(http.Response.json<WebOkBody>(200, WebOkBody { ok: false, message: if msg.is_empty() { "Verification failed." } else { msg } }))
+                }
+                std.sys.IoError { kind, .. } => {
+                    return security_headers(json_err(500, "Failed to run verify: $kind"))
+                }
+            }
+            let msg = redact_secrets(out.stdout.trim(), secrets.view_of())
+            http.Response.json<WebOkBody>(200, WebOkBody { ok: true, message: if msg.is_empty() { "Verified." } else { msg } })
+        }
+        // 16: GET /api/watch
+        16 => http.Response.json<WebWatchJson>(200, build_watch_json(data_dir))
+        // 17: POST /api/watch
+        17 => {
+            let body = req.json<WebWatchPostReq>() catch {
+                http.Answered { answer } => return security_headers(answer)
+            }
+            let wp = default_watch_config_path()
+            let wcfg = load_auto_backup_config(wp)
+            match body.action {
+                "set_enabled" => wcfg.enabled = body.enabled
+                "add" => match add_watch_target(mut wcfg, body.path, data_dir, temp_dir) {
+                    .Ok(_) => ()
+                    .Err(e) => return security_headers(json_err(400, e))
+                }
+                "remove" => { let _ = remove_watch_target(mut wcfg, body.path) }
+                "toggle" => { let _ = toggle_watch_target(mut wcfg, body.path) }
+                _ => return security_headers(json_err(400, "Unknown watch action"))
+            }
+            match save_auto_backup_config(wp, wcfg) {
+                .Ok(()) => http.Response.json<WebWatchJson>(200, build_watch_json(data_dir))
+                .Err(e) => json_err(500, e)
+            }
+        }
+        // 18: POST /api/watch/service
+        18 => {
+            let body = req.json<WebServiceReq>() catch {
+                http.Answered { answer } => return security_headers(answer)
+            }
+            let res: Result<(), str> = match body.action {
+                "install" => match install_systemd_user_service() { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+                "start" => start_systemd_service()
+                "stop" => stop_systemd_service()
+                "uninstall" => uninstall_systemd_user_service()
+                _ => .Err("Unknown service action")
+            }
+            match res {
+                .Ok(()) => http.Response.json<WebOkBody>(200, WebOkBody { ok: true })
+                .Err(e) => json_err(500, e)
+            }
+        }
+        // 19: POST /api/pick
+        19 => {
+            let body = req.json<WebPickReq>() catch {
+                http.Answered { answer } => return security_headers(answer)
+            }
+            let start = if body.initial_dir.trim().is_empty() { home_dir.clone() } else { body.initial_dir.trim() }
+            match body.kind {
+                "folder" => match pick_directory_via_zenity("Select folder", start) {
+                    .Ok(.Some(p)) => http.Response.json<WebPickResp>(200, WebPickResp { paths: [p] })
+                    .Ok(.None) => http.Response.json<WebPickResp>(200, WebPickResp { paths: [] })
+                    .Err(e) => json_err(500, e)
+                }
+                "file" => match pick_single_file_via_zenity("Select file", start) {
+                    .Ok(.Some(p)) => http.Response.json<WebPickResp>(200, WebPickResp { paths: [p] })
+                    .Ok(.None) => http.Response.json<WebPickResp>(200, WebPickResp { paths: [] })
+                    .Err(e) => json_err(500, e)
+                }
+                _ => match pick_files_via_zenity() {
+                    .Ok(ps) => http.Response.json<WebPickResp>(200, WebPickResp { paths: ps })
+                    .Err(e) => json_err(500, e)
+                }
+            }
+        }
+        // 20: POST /api/cache/clear
+        20 => {
+            let (_, _, td, _) = load_web_cfg_and_dirs()
+            match clear_cache_dir_safely(td, home_dir) {
+                .Ok(freed) => http.Response.json<WebCacheClearResp>(200, WebCacheClearResp { freed, cache_bytes: measure_dir_bytes(td, 6) })
+                .Err(e) => json_err(400, e)
+            }
+        }
+        // 21: POST /api/open-data-dir
+        21 => {
+            let (_, dd, _, _) = load_web_cfg_and_dirs()
+            match open_folder_in_file_manager(dd) {
+                .Ok(()) => http.Response.json<WebOkBody>(200, WebOkBody { ok: true })
+                .Err(e) => json_err(500, e)
+            }
+        }
+        // 22: POST /api/preview-image
+        22 => {
+            let body = req.json<WebPathReq>() catch {
+                http.Answered { answer } => return security_headers(answer)
+            }
+            let (cfg_opt, _, td, sf) = load_web_cfg_and_dirs()
+            let .Some(cfg) = cfg_opt else { return security_headers(json_err(400, "Configure Telegram credentials in Settings first.")) }
+            let jobs = load_jobs_vec(sf)
+            let .Some(job) = find_completed_job_with_id(jobs.view_of(), body.path) else {
+                return security_headers(json_err(404, "No completed backup found for this file."))
+            }
+            let .Some(remote_id) = job.telegram_file_id else {
+                return security_headers(json_err(400, "No Telegram file_id recorded for this item."))
+            }
+            let cache_dir = std.path.join(td, "preview-cache")
+            let dest = std.path.join(cache_dir, job.file_name)
+            match run_fetch_preview_helper(cfg, remote_id, dest) {
+                .Ok(saved) => http.Response.json<WebPreviewResp>(200, WebPreviewResp { path: saved })
+                .Err(e) => json_err(500, e)
+            }
+        }
+        _ => json_err(404, "Not found")
+    }
+    security_headers(resp)
+}
+
+/// Blood `http.App` layer exposing TGCloud's loopback Web UI and JSON API.
+pub layer WebApp(st_shared: std.sync.Shared<std.sync.Mutex<WebState>>): http.App needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/api/ping", 1)?
+        b.add(.Post, "/api/quit", 2)?
+        b.add(.Get, "/api/state", 3)?
+        b.add(.Get, "/api/browse", 4)?
+        b.add(.Get, "/api/vault", 5)?
+        b.add(.Get, "/api/jobs", 6)?
+        b.add(.Post, "/api/backup", 7)?
+        b.add(.Get, "/api/file", 8)?
+        b.add(.Post, "/api/restore", 9)?
+        b.add(.Get, "/api/op", 10)?
+        b.add(.Post, "/api/stream", 11)?
+        b.add(.Post, "/api/stream/stop", 12)?
+        b.add(.Get, "/api/settings", 13)?
+        b.add(.Post, "/api/settings", 14)?
+        b.add(.Post, "/api/verify", 15)?
+        b.add(.Get, "/api/watch", 16)?
+        b.add(.Post, "/api/watch", 17)?
+        b.add(.Post, "/api/watch/service", 18)?
+        b.add(.Post, "/api/pick", 19)?
+        b.add(.Post, "/api/cache/clear", 20)?
+        b.add(.Post, "/api/open-data-dir", 21)?
+        b.add(.Post, "/api/preview-image", 22)?
+        b.add(.Get, "/api/thumb", 23)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_web_request(st_shared, mut req)
+    }
+}
+
+priv fn try_launch_browser_app(url: str) needs { std.sys.Process } {
+    let app_browsers: [str; 4] = ["chromium", "chromium-browser", "google-chrome", "brave-browser"]
+    for bin in app_browsers {
+        let cmd = std.sys.Command {
+            program: bin.clone()
+            args: ["--app=$url"]
+            cwd: ""
+            env: .None
+            stdout: .Null
+            stderr: .Null
+            timeout_ns: 0
+            raw_win_args: .None
+        }
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null
+            stdout: .Null
+            stderr: .Null
+            own_group: true
+            reset_sigpipe: false
+            detached: true
+        }
+        if (try std.sys.spawn_io(cmd, opts)).ok() is .Some(child) {
+            let _ = detach_child_pid(move child)
+            return
+        }
+    }
+    let (opener, args): (str, Vec<str>) = match std.os.target() {
+        .MacOs => ("open", [url.clone()])
+        .Windows => ("cmd", ["/C", "start", "", url.clone()])
+        _ => ("xdg-open", [url.clone()])
+    }
+    let fallback = std.sys.Command {
+        program: opener
+        args
+        cwd: ""
+        env: .None
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0
+        raw_win_args: .None
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: false
+        detached: true
+    }
+    if (try std.sys.spawn_io(fallback, opts)).ok() is .Some(child) {
+        let _ = detach_child_pid(move child)
+    }
+}
+
+/// Active loopback Web UI server resources ready to be served under `provide { WebApp(...) }`.
+pub struct WebServerHandle {
+    pub listener: std.os.Fd
+    pub signals: std.sys.SignalWatcher
+    pub st_shared: std.sync.Shared<std.sync.Mutex<WebState>>
+    pub st_tick: std.sync.Shared<std.sync.Mutex<WebState>>
+}
+
+/// Binds the loopback-only TGCloud Web UI server, generates its session token,
+/// prints the launch URL, and optionally opens the browser in `--app` mode.
+pub fn prepare_web_ui(
+    port: u16,
+    open_browser: bool,
+) -> Result<WebServerHandle, u8> needs { std.sys.Net, std.sys.Signals, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let rand_bytes = std.sys.Random.bytes(16) catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("failed to generate session token (errno=$code)")
+            return .Err(1)
+        }
+    }
+    let token = std.enc.hex_str(rand_bytes.view_of())
+    let listener = http.listen(port) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("failed to bind loopback web UI port $port: $kind")
+            return .Err(1)
+        }
+    }
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.eprintln("failed to read bound web UI port: $kind")
+            return .Err(1)
+        }
+    }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.eprintln("failed to open signal watcher: $kind")
+            return .Err(1)
+        }
+    }
+
+    let home_dir = default_home_dir()
+    let st_shared = std.sync.Shared.new_mutex(WebState.new(token, bound_port, home_dir))
+    let st_tick = std.sync.Shared.share(st_shared)
+    let url = "http://127.0.0.1:$bound_port/#t=$token"
+    std.sys.Stdio.write_out("TGCloud Web UI listening at $url\n") ?? ()
+    if open_browser {
+        try_launch_browser_app(url)
+    }
+
+    .Ok(WebServerHandle {
+        listener
+        signals
+        st_shared
+        st_tick
+    })
+}
+
+/// Runs the HTTP accept loop until SIGINT/SIGTERM, `POST /api/quit`, or idle timeout.
+pub fn serve_web_ui(
+    listener: std.os.Fd,
+    signals: std.sys.SignalWatcher,
+    st_tick: std.sync.Shared<std.sync.Mutex<WebState>>,
+) -> Result<(), str> needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    let opts = http.ServeOptions {
+        tick_ms: .Some(2_000u64)
+        drain_ms: 2_000u64
+    }
+    let serve_err: Option<str> = .None
+    http.serve_on_signals(listener, signals, opts, { _now_ms =>
+        let t_ms = std.sys.Clock.now() / 1_000_000
+        std.sync.Shared.with_mutex(st_tick) { st =>
+            if st.quit_requested {
+                .Stop
+            } else if st.seen_ping && t_ms > st.last_ping_ms.saturating_add(WEB_IDLE_SHUTDOWN_MS) {
+                .Stop
+            } else {
+                .Continue
+            }
+        }
+    }) catch {
+        std.sys.IoError { kind, .. } => serve_err = .Some("web server error: $kind")
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => serve_err = .Some("web route conflict")
+    }
+    match serve_err {
+        .Some(m) => .Err(m)
+        .None => .Ok(())
+    }
+}
+
+/// Stops any active preview stream subprocess and releases Web UI server resources.
+pub fn finish_web_ui(
+    move listener: std.os.Fd,
+    move signals: std.sys.SignalWatcher,
+    move st_tick: std.sync.Shared<std.sync.Mutex<WebState>>,
+    srv_res: Result<(), str>,
+) -> u8 needs { std.sys.Net, std.sys.Signals, std.sys.Process, std.sys.Stdio } {
+    let stream_pid = std.sync.Shared.with_mutex(st_tick) { mut st =>
+        let p = st.stream_pid
+        st.stream_pid = .None
+        p
+    }
+    terminate_pid_quiet(stream_pid)
+    std.sync.Shared.release_mutex(move st_tick)
+    let _ = try std.sys.SignalWatcher.close(move signals)
+    std.sys.Net.close_quiet(move listener)
+    match srv_res {
+        .Ok(()) => 0
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("$msg")
+            1
+        }
+    }
+}

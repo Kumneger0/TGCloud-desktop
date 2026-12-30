@@ -5,8 +5,10 @@ priv fn print_usage() needs { std.sys.Stdio } {
         TGCloud - Linux desktop backup client using Telegram's Local Bot API server
 
         Usage:
-          tgcloud                     Launch the native Linux desktop GUI window
-          tgcloud gui                 Launch the native Linux desktop GUI window
+          tgcloud                     Launch the native GPU desktop GUI (or Web UI if TGCLOUD_UI=web)
+          tgcloud gui                 Launch the native GPU desktop GUI window
+          tgcloud web [--port N] [--no-open]
+                                      Launch the local loopback Web UI in your browser
           tgcloud status              Check bundled Local Bot API binary and job queue summary
           tgcloud verify              Start Local Bot API server, verify bot token & channel, stop
           tgcloud backup <file>...    Enqueue files and upload them via the Local Bot API server
@@ -26,6 +28,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
           TGCLOUD_DATA_DIR            Persistent server state directory
           TGCLOUD_TEMP_DIR            Ephemeral HTTP temp directory (cleaned on shutdown)
           TGCLOUD_PORT                Local loopback port (default: 0, auto-allocated)
+          TGCLOUD_UI                  Default UI mode when launched with no args (gpu | web; default: gpu)
           TGCLOUD_BOT_API_BIN         Optional override path to telegram-bot-api binary
           TGCLOUD_STATE_FILE          Optional override path to backup-jobs.json
           TGCLOUD_WATCH_CONFIG        Optional override path to auto-backup.json
@@ -212,17 +215,20 @@ priv fn cmd_backup(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.s
             return 1
         }
     }
-    for path in args {
-        let outcome = enqueue_summary(mut store, cfg.channel_id, path) catch {
-            CliError { message } => {
-                std.sys.Stdio.eprintln("failed to enqueue '$path': $message")
-                return 1
+    let pending_only = args.len() == 1 && args[0] == "--pending"
+    if !pending_only {
+        for path in args {
+            let outcome = enqueue_summary(mut store, cfg.channel_id, path) catch {
+                CliError { message } => {
+                    std.sys.Stdio.eprintln("failed to enqueue '$path': $message")
+                    return 1
+                }
             }
-        }
-        match outcome {
-            .Queued { job_id } => std.sys.Stdio.write_out("queued $job_id: $path\n") ?? ()
-            .AlreadyQueued { job_id } => std.sys.Stdio.write_out("already queued $job_id: $path\n") ?? ()
-            .Deduplicated { existing_job_id, telegram_message_id } => std.sys.Stdio.write_out("deduplicated ($existing_job_id, msg=$telegram_message_id): $path\n") ?? ()
+            match outcome {
+                .Queued { job_id } => std.sys.Stdio.write_out("queued $job_id: $path\n") ?? ()
+                .AlreadyQueued { job_id } => std.sys.Stdio.write_out("already queued $job_id: $path\n") ?? ()
+                .Deduplicated { existing_job_id, telegram_message_id } => std.sys.Stdio.write_out("deduplicated ($existing_job_id, msg=$telegram_message_id): $path\n") ?? ()
+            }
         }
     }
     if store.due_job_ids(std.sys.Clock.now()).len() == 0 {
@@ -339,6 +345,7 @@ priv fn cmd_restore_file(args: [str]) -> u8 needs { TdJson, std.sys.Fs, std.sys.
 
 priv fn cmd_restore_batch(args: [str]) -> u8 needs { TdJson, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let manifest_path = parse_flag_value(args, "--manifest") ?? ""
+    let report_path = parse_flag_value(args, "--report")
     if manifest_path.is_empty() {
         std.sys.Stdio.eprintln("restore-batch requires --manifest <path>")
         return 2
@@ -367,11 +374,18 @@ priv fn cmd_restore_batch(args: [str]) -> u8 needs { TdJson, std.sys.Fs, std.sys
     }
     let report = restore_telegram_files_batch(cfg, manifest.items.view_of()) catch {
         err => {
+            if report_path is .Some(rp) {
+                let err_rep = RestoreBatchReport { restored: 0, failed: manifest.items.len(), last_error: .Some("$err") }
+                let _ = try std.sys.Fs.write(rp, std.bytes.of_str(std.json.encode(err_rep)))
+            }
             std.sys.Stdio.eprintln("$err")
             return 1
         }
     }
     let encoded = std.json.encode(report)
+    if report_path is .Some(rp) {
+        let _ = try std.sys.Fs.write(rp, std.bytes.of_str(encoded))
+    }
     std.sys.Stdio.write_out("$encoded\n") ?? ()
     if report.failed > 0 && report.restored == 0 { 1 } else { 0 }
 }
@@ -714,8 +728,33 @@ priv fn cmd_watch(args: [str]) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Pr
     }
 }
 
-/// TGCloud entry point: launches the native Linux desktop GUI with no args (or `gui`),
-/// or dispatches CLI subcommands.
+priv fn parse_web_args(args: [str]) -> Result<(u16, bool), u8> needs { std.sys.Stdio } {
+    let port: u16 = 0
+    let open_browser = true
+    let port_str = parse_flag_value(args, "--port") ?? ""
+    if !port_str.is_empty() {
+        let parsed = std.num.parse_u64(port_str) catch {
+            std.Malformed { .. } | std.Overflow => {
+                std.sys.Stdio.eprintln("invalid --port value: '$port_str'")
+                return .Err(2)
+            }
+        }
+        if parsed > 65535 {
+            std.sys.Stdio.eprintln("invalid --port value: must be 0..65535")
+            return .Err(2)
+        }
+        port = parsed.to_u16()
+    }
+    for a in args {
+        if a == "--no-open" {
+            open_browser = false
+        }
+    }
+    .Ok((port, open_browser))
+}
+
+/// TGCloud entry point: defaults to the GPU desktop window (or the local Web UI when
+/// `TGCLOUD_UI=web`), supports explicit `gui` / `web` subcommands, and dispatches CLI commands.
 pub fn main() -> u8 {
     provide {
         std.sys.Host
@@ -726,6 +765,24 @@ pub fn main() -> u8 {
         log.Stderr(log.Stderr.Config { format: .Text, min_level: .Info })
     } {
         let args = std.os.args()
+        let ui_env = ascii_lower_str((std.sys.Env.var_non_empty("TGCLOUD_UI") ?? "gpu").trim())
+        let launch_web = (args.len() == 0 && ui_env == "web") || (args.len() > 0 && args[0] == "web")
+        if launch_web {
+            let web_args = if args.len() == 0 { args.view_of() } else { args.view_of()[1..] }
+            let (port, open_browser) = match parse_web_args(web_args) {
+                .Ok(v) => v
+                .Err(code) => return code
+            }
+            let h = match prepare_web_ui(port, open_browser) {
+                .Ok(v) => v
+                .Err(code) => return code
+            }
+            let srv_res = provide { WebApp(h.st_shared) } {
+                serve_web_ui(h.listener, h.signals, h.st_tick)
+            }
+            std.sync.Shared.release_mutex(move h.st_shared)
+            return finish_web_ui(move h.listener, move h.signals, move h.st_tick, srv_res)
+        }
         if args.len() == 0 || args[0] == "gui" {
             return provide { ui.WindowHost } {
                 run_desktop_gui()

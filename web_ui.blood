@@ -1,0 +1,1428 @@
+namespace tgcloud
+
+/// Returns the self-contained HTML/CSS/JS frontend for the loopback TGCloud Web UI.
+/// Uses native browser font rendering, inline SVG icons, and zero external CDN requests.
+pub fn web_index_html() -> str {
+    r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TGCloud</title>
+<style>
+:root {
+  color-scheme: light;
+  --scroll-thumb: rgba(100,116,139,0.32);
+  --scroll-thumb-hover: rgba(100,116,139,0.52);
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #f1f3f6;
+  --hover: #eef1f6;
+  --border: #e3e7ee;
+  --border-strong: #cdd4df;
+  --text: #111827;
+  --muted: #5b6577;
+  --subtle: #8b95a7;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: rgba(37,99,235,0.10);
+  --ok: #15803d;
+  --ok-soft: rgba(22,163,74,0.12);
+  --warn: #b45309;
+  --warn-soft: rgba(217,119,6,0.12);
+  --danger: #b91c1c;
+  --danger-soft: rgba(220,38,38,0.12);
+  --shadow: 0 12px 32px rgba(15,23,42,0.14);
+  --radius: 10px;
+  --font: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', Ubuntu, Cantarell, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+html[data-theme='dark'] {
+  color-scheme: dark;
+  --scroll-thumb: rgba(148,163,184,0.24);
+  --scroll-thumb-hover: rgba(148,163,184,0.42);
+  --bg: #0f1115;
+  --surface: #161920;
+  --surface-2: #1d212b;
+  --hover: #212633;
+  --border: #262c38;
+  --border-strong: #343c4d;
+  --text: #eef1f6;
+  --muted: #9aa3b2;
+  --subtle: #6b7485;
+  --accent: #3b82f6;
+  --accent-hover: #2563eb;
+  --accent-soft: rgba(59,130,246,0.16);
+  --ok: #4ade80;
+  --ok-soft: rgba(34,197,94,0.15);
+  --warn: #fbbf24;
+  --warn-soft: rgba(245,158,11,0.16);
+  --danger: #f87171;
+  --danger-soft: rgba(239,68,68,0.16);
+  --shadow: 0 16px 40px rgba(0,0,0,0.45);
+}
+* { box-sizing: border-box; }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+*::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--scroll-thumb-hover);
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-corner { background: transparent; }
+@supports not selector(::-webkit-scrollbar) {
+  * { scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) transparent; }
+}
+html, body { height: 100%; margin: 0; padding: 0; }
+body {
+  font-family: var(--font);
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--text);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overflow: hidden;
+}
+button, input { font-family: inherit; font-size: inherit; color: inherit; }
+button { cursor: pointer; border: 0; background: none; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+.app { display: flex; flex-direction: column; height: 100vh; }
+
+/* Header */
+.topbar {
+  height: 54px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.brand { display: flex; align-items: center; gap: 10px; margin-right: 8px; }
+.logo {
+  width: 30px; height: 30px; border-radius: 8px;
+  background: linear-gradient(135deg, #2563eb, #0ea5e9);
+  display: grid; place-items: center; color: #fff;
+  box-shadow: 0 2px 8px rgba(37,99,235,0.28);
+}
+.brand-title { font-weight: 650; font-size: 15px; letter-spacing: -0.01em; }
+.brand-sub { font-size: 11.5px; color: var(--muted); line-height: 1.1; }
+.spacer { flex: 1; }
+.spin-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; color: var(--muted); padding: 4px 10px;
+  background: var(--surface-2); border-radius: 999px; border: 1px solid var(--border);
+}
+.spinner {
+  width: 13px; height: 13px; border-radius: 50%;
+  border: 2px solid var(--border-strong); border-top-color: var(--accent);
+  animation: spin 0.7s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* Buttons & badges */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 32px; padding: 0 12px; border-radius: 7px; font-weight: 500; font-size: 13px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  transition: background 0.12s, border-color 0.12s, transform 0.08s;
+  white-space: nowrap;
+}
+.btn:hover:not(:disabled) { background: var(--hover); border-color: var(--border-strong); }
+.btn.sm { height: 28px; padding: 0 9px; font-size: 12.5px; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+.btn.ghost { border-color: transparent; background: transparent; color: var(--muted); }
+.btn.ghost:hover:not(:disabled) { background: var(--hover); color: var(--text); border-color: transparent; }
+.btn.danger { color: var(--danger); border-color: var(--danger-soft); background: var(--danger-soft); }
+.btn.danger:hover:not(:disabled) { filter: brightness(0.95); }
+.btn.active { background: var(--accent-soft); color: var(--accent); border-color: rgba(59,130,246,0.35); }
+.icon-btn {
+  width: 30px; height: 30px; display: grid; place-items: center; border-radius: 7px;
+  color: var(--muted); border: 1px solid transparent;
+}
+.icon-btn:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 22px; padding: 0 8px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 550; white-space: nowrap;
+  background: var(--surface-2); color: var(--muted);
+}
+.badge.ok { background: var(--ok-soft); color: var(--ok); }
+.badge.warn { background: var(--warn-soft); color: var(--warn); }
+.badge.danger { background: var(--danger-soft); color: var(--danger); }
+.badge.accent { background: var(--accent-soft); color: var(--accent); }
+
+/* Workspace layout */
+.workspace { display: flex; flex: 1; min-height: 0; }
+.sidebar {
+  width: 232px; flex-shrink: 0;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  padding: 14px 10px;
+  display: flex; flex-direction: column; gap: 6px;
+  overflow-y: auto;
+}
+.sec-label {
+  font-size: 11px; font-weight: 650; letter-spacing: 0.05em;
+  text-transform: uppercase; color: var(--subtle);
+  padding: 8px 10px 4px;
+}
+.nav-item {
+  width: 100%; display: flex; align-items: center; gap: 9px;
+  height: 34px; padding: 0 10px; border-radius: 7px;
+  color: var(--muted); font-weight: 500; text-align: left;
+  transition: background 0.1s, color 0.1s;
+}
+.nav-item:hover { background: var(--hover); color: var(--text); }
+.nav-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.nav-item .count { margin-left: auto; font-size: 11.5px; color: var(--subtle); font-variant-numeric: tabular-nums; }
+.nav-item.active .count { color: var(--accent); }
+.divider { height: 1px; background: var(--border); margin: 6px 8px; }
+.storage-card {
+  margin-top: auto; padding: 12px; border-radius: var(--radius);
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.storage-top { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 8px; }
+.storage-top .k { font-size: 12px; color: var(--muted); }
+.storage-top .v { font-size: 16px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.prog-track { height: 5px; border-radius: 99px; background: var(--border-strong); overflow: hidden; margin-bottom: 8px; }
+.prog-fill { height: 100%; background: var(--accent); border-radius: 99px; transition: width 0.25s ease; }
+.storage-meta { font-size: 11.5px; color: var(--muted); }
+.srv-line { display: flex; align-items: center; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); font-size: 11.5px; color: var(--muted); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--subtle); flex-shrink: 0; }
+.dot.ok { background: #22c55e; }
+.dot.danger { background: #ef4444; }
+.dot.accent { background: var(--accent); }
+
+/* Main pane */
+.main {
+  flex: 1; min-width: 0; display: flex; flex-direction: column;
+  padding: 14px 18px 10px; gap: 10px; position: relative;
+}
+.banner {
+  display: flex; align-items: center; gap: 10px; padding: 9px 12px;
+  border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface); font-size: 13px;
+}
+.banner.warn { background: var(--warn-soft); border-color: rgba(217,119,6,0.28); color: var(--text); }
+.banner.danger { background: var(--danger-soft); border-color: rgba(220,38,38,0.28); color: var(--text); }
+.crumbs-row { display: flex; align-items: center; gap: 6px; min-height: 32px; }
+.crumbs { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; min-width: 0; }
+.crumb-sep { color: var(--subtle); font-size: 13px; padding: 0 2px; }
+.toolbar { display: flex; align-items: center; gap: 8px; }
+.search-wrap { position: relative; flex: 1; max-width: 460px; }
+.search-wrap svg { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: var(--subtle); pointer-events: none; }
+.input {
+  width: 100%; height: 32px; padding: 0 10px; border-radius: 7px;
+  border: 1px solid var(--border); background: var(--surface);
+  color: var(--text); outline: none; transition: border-color 0.12s;
+}
+.search-wrap .input { padding-left: 32px; padding-right: 28px; }
+.input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.search-clear { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 20px; height: 20px; border-radius: 50%; color: var(--subtle); }
+.search-clear:hover { background: var(--hover); color: var(--text); }
+.seg {
+  display: inline-flex; padding: 2px; border-radius: 8px;
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.seg button { height: 26px; padding: 0 10px; border-radius: 6px; font-size: 12.5px; font-weight: 500; color: var(--muted); }
+.seg button.active { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
+
+/* Category strip & overview cards */
+.cat-strip { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.cat-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.cat-card {
+  display: flex; align-items: center; gap: 11px; padding: 12px;
+  border-radius: var(--radius); background: var(--surface);
+  border: 1px solid var(--border); text-align: left;
+  transition: border-color 0.12s, background 0.12s;
+}
+.cat-card:hover { background: var(--hover); border-color: var(--border-strong); }
+.cat-card .title { font-weight: 600; font-size: 13.5px; }
+.cat-card .sub { font-size: 12px; color: var(--muted); }
+
+/* File chip icons */
+.chip {
+  width: 30px; height: 30px; border-radius: 7px; flex-shrink: 0;
+  display: grid; place-items: center; font-weight: 650; font-size: 9.5px; letter-spacing: 0.02em;
+}
+.chip.lg { width: 44px; height: 44px; border-radius: 10px; font-size: 11px; }
+.chip.xl { width: 64px; height: 64px; border-radius: 14px; font-size: 13px; }
+.chip.dir { background: rgba(59,130,246,0.14); color: #2563eb; }
+.chip.image { background: rgba(16,185,129,0.14); color: #059669; }
+.chip.video { background: rgba(139,92,246,0.14); color: #7c3aed; }
+.chip.audio { background: rgba(236,72,153,0.14); color: #db2777; }
+.chip.pdf { background: rgba(239,68,68,0.14); color: #dc2626; }
+.chip.archive { background: rgba(245,158,11,0.15); color: #b45309; }
+.chip.code { background: rgba(6,182,212,0.14); color: #0891b2; }
+.chip.document { background: rgba(99,102,241,0.14); color: #4f46e5; }
+.chip.other { background: rgba(100,116,139,0.14); color: #475569; }
+html[data-theme='dark'] .chip.dir { color: #93c5fd; }
+html[data-theme='dark'] .chip.image { color: #6ee7b7; }
+html[data-theme='dark'] .chip.video { color: #c4b5fd; }
+html[data-theme='dark'] .chip.audio { color: #f9a8d4; }
+html[data-theme='dark'] .chip.pdf { color: #fca5a5; }
+html[data-theme='dark'] .chip.archive { color: #fcd34d; }
+html[data-theme='dark'] .chip.code { color: #67e8f9; }
+html[data-theme='dark'] .chip.document { color: #a5b4fc; }
+html[data-theme='dark'] .chip.other { color: #cbd5e1; }
+
+/* Viewport */
+.viewport { flex: 1; min-height: 0; overflow-y: auto; padding-right: 2px; }
+.table-box {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); overflow: hidden;
+}
+table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+thead th {
+  position: sticky; top: 0; z-index: 2;
+  background: var(--surface); border-bottom: 1px solid var(--border);
+  font-size: 11px; font-weight: 650; letter-spacing: 0.04em;
+  text-transform: uppercase; color: var(--subtle);
+  text-align: left; padding: 9px 10px;
+}
+tbody tr { border-bottom: 1px solid var(--border); transition: background 0.08s; }
+tbody tr:last-child { border-bottom: 0; }
+tbody tr:hover { background: var(--hover); }
+tbody tr.selected { background: var(--accent-soft); }
+td { padding: 7px 10px; vertical-align: middle; font-size: 13.5px; }
+td.muted { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.col-cb { width: 42px; text-align: center; }
+.col-size { width: 96px; }
+.col-mod { width: 108px; }
+.col-status { width: 185px; text-align: right; }
+.name-cell { display: flex; align-items: center; gap: 10px; min-width: 0; cursor: pointer; }
+.name-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 450; }
+.name-text.dir { font-weight: 560; }
+.status-cell { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; vertical-align: middle; }
+
+/* Grid */
+.grid-head { display: flex; align-items: center; gap: 8px; padding: 0 2px 8px; color: var(--muted); font-size: 12.5px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 11px; }
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 11px; display: flex; flex-direction: column; gap: 8px;
+  transition: border-color 0.12s, background 0.12s;
+}
+.card:hover { background: var(--hover); border-color: var(--border-strong); }
+.card.selected { border-color: var(--accent); background: var(--accent-soft); }
+.card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.card-body { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 7px; padding: 2px 0 4px; cursor: pointer; min-width: 0; }
+.card-thumb {
+  width: 100%; aspect-ratio: 16 / 10; border-radius: 7px; overflow: hidden;
+  background: var(--surface-2); display: grid; place-items: center;
+}
+.card-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.card-name { width: 100%; font-size: 13px; font-weight: 520; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-meta { font-size: 11.5px; color: var(--muted); }
+
+/* Empty & pager */
+.empty {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 48px 24px; text-align: center; color: var(--muted);
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+}
+.pager { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 14px; color: var(--muted); font-size: 12.5px; }
+
+/* Selection action bar */
+.sel-bar {
+  display: flex; align-items: center; gap: 10px;
+  padding: 9px 14px; border-radius: var(--radius);
+  background: var(--surface); border: 1px solid var(--accent);
+  box-shadow: 0 6px 20px rgba(37,99,235,0.16);
+}
+.sel-bar .meta { font-size: 12.5px; color: var(--muted); }
+.footer { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--subtle); padding-top: 2px; }
+
+/* Slide-over drawer */
+.scrim { position: fixed; inset: 0; background: rgba(0,0,0,0.36); z-index: 40; display: flex; justify-content: flex-end; }
+.drawer {
+  width: min(500px, 96vw); height: 100%; background: var(--surface);
+  border-left: 1px solid var(--border); box-shadow: var(--shadow);
+  display: flex; flex-direction: column;
+}
+.drawer-head { display: flex; align-items: center; gap: 8px; padding: 14px 18px; border-bottom: 1px solid var(--border); }
+.drawer-head h2 { margin: 0; font-size: 15.5px; font-weight: 650; }
+.drawer-body { flex: 1; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 14px; }
+.drawer-foot { padding: 12px 18px; border-top: 1px solid var(--border); display: flex; align-items: center; gap: 8px; }
+.panel-card { padding: 12px 14px; border-radius: var(--radius); background: var(--surface-2); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 9px; }
+.field { display: flex; flex-direction: column; gap: 4px; }
+.field label { font-size: 12px; font-weight: 550; color: var(--muted); }
+.field-row { display: flex; gap: 6px; align-items: center; }
+.preview-stage {
+  background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius);
+  min-height: 260px; max-height: 440px; display: grid; place-items: center; overflow: hidden; padding: 8px;
+}
+.preview-stage img, .preview-stage video { max-width: 100%; max-height: 420px; border-radius: 6px; display: block; }
+.preview-stage audio { width: 100%; }
+.preview-stage iframe { width: 100%; height: 390px; border: 0; border-radius: 6px; background: #fff; }
+.job-row { padding: 10px 0; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 3px; }
+.job-row:last-child { border-bottom: 0; }
+.job-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.job-name { font-weight: 520; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-meta { font-size: 11.5px; color: var(--muted); }
+.job-err { font-size: 11.5px; color: var(--danger); }
+.target-row { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.target-row:last-child { border-bottom: 0; }
+.target-path { flex: 1; font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.note { font-size: 12px; color: var(--muted); line-height: 1.45; }
+.toasts { position: fixed; right: 18px; bottom: 18px; z-index: 60; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+.toast {
+  pointer-events: auto; min-width: 240px; max-width: 400px;
+  padding: 10px 14px; border-radius: 9px; background: var(--surface);
+  border: 1px solid var(--border-strong); box-shadow: var(--shadow);
+  font-size: 13px; display: flex; align-items: center; gap: 9px;
+}
+.toast.ok { border-left: 3px solid #22c55e; }
+.toast.warn { border-left: 3px solid #f59e0b; }
+.toast.danger { border-left: 3px solid #ef4444; }
+.toast.accent { border-left: 3px solid var(--accent); }
+.switch { position: relative; width: 36px; height: 20px; border-radius: 99px; background: var(--border-strong); flex-shrink: 0; transition: background 0.15s; }
+.switch.on { background: var(--accent); }
+.switch::after { content: ''; position: absolute; width: 16px; height: 16px; border-radius: 50%; background: #fff; top: 2px; left: 2px; transition: transform 0.15s; box-shadow: 0 1px 2px rgba(0,0,0,0.2); }
+.switch.on::after { transform: translateX(16px); }
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="root" class="app"></div>
+<div id="toasts" class="toasts"></div>
+<script>
+(() => {
+  'use strict';
+
+  const hashParams = new URLSearchParams(location.hash.slice(1));
+  const TOKEN = hashParams.get('t') || sessionStorage.getItem('tgcloud_tok') || '';
+  if (TOKEN) {
+    sessionStorage.setItem('tgcloud_tok', TOKEN);
+    if (location.hash) history.replaceState(null, '', location.pathname);
+  }
+
+  const savedTheme = localStorage.getItem('tgcloud_theme');
+  const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  let theme = savedTheme || (prefersDark ? 'dark' : 'light');
+  document.documentElement.dataset.theme = theme;
+
+  const PAGE_SIZE = 100;
+  const state = {
+    boot: null,
+    view: 'local', // 'local' | 'vault'
+    activePlace: 'home',
+    currentDir: '',
+    breadcrumbs: [],
+    entries: [],
+    vaultCategory: 'all',
+    vaultStats: null,
+    vaultTotal: 0,
+    vaultLimit: PAGE_SIZE,
+    query: '',
+    sortBy: 'name',
+    sortAsc: true,
+    showHidden: false,
+    viewMode: localStorage.getItem('tgcloud_view') || 'list',
+    selected: new Set(),
+    drawer: null, // null | 'preview' | 'transfers' | 'autobackup' | 'settings'
+    preview: null,
+    previewUrl: '',
+    streamUrl: '',
+    streamTitle: '',
+    jobs: [],
+    manualPath: '',
+    watch: null,
+    settings: null,
+    advancedOpen: false,
+    busy: '',
+    activeOpId: '',
+    banner: '',
+    bannerTone: 'warn',
+    error: ''
+  };
+
+  const ICONS = {
+    cloud: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m0 0-5 5m5-5 5 5"/><path d="M5 19h14"/></svg>',
+    folder: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+    home: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>',
+    vault: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>',
+    search: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+    sun: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+    moon: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>',
+    close: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>',
+    up: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg>',
+    refresh: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>'
+  };
+
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function fmtBytes(n) {
+    n = Number(n || 0);
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + ' KiB';
+    if (n < 1073741824) return (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + ' MiB';
+    return (n / 1073741824).toFixed(2) + ' GiB';
+  }
+  function fmtRel(ns) {
+    ns = Number(ns || 0);
+    if (ns <= 0) return '—';
+    const d = Math.floor((Date.now() - ns / 1e6) / 1000);
+    if (d < 60) return 'Just now';
+    if (d < 3600) return Math.floor(d / 60) + 'm ago';
+    if (d < 86400) return Math.floor(d / 3600) + 'h ago';
+    if (d < 2592000) return Math.floor(d / 86400) + 'd ago';
+    if (d < 31536000) return Math.floor(d / 2592000) + 'mo ago';
+    return Math.floor(d / 31536000) + 'y ago';
+  }
+  function chipLabel(cat) {
+    return { dir:'DIR', image:'IMG', video:'VID', audio:'AUD', pdf:'PDF', archive:'ZIP', code:'DEV', document:'DOC', other:'FILE' }[cat] || 'FILE';
+  }
+  function fileUrl(path) {
+    return '/api/file?path=' + encodeURIComponent(path) + '&t=' + encodeURIComponent(TOKEN);
+  }
+  function thumbUrl(path) {
+    return '/api/thumb?path=' + encodeURIComponent(path) + '&t=' + encodeURIComponent(TOKEN);
+  }
+  function toast(msg, tone) {
+    const host = document.getElementById('toasts');
+    const el = document.createElement('div');
+    el.className = 'toast ' + (tone || 'accent');
+    el.textContent = msg;
+    host.appendChild(el);
+    setTimeout(() => { el.remove(); }, tone === 'danger' ? 6000 : 3800);
+  }
+  async function api(path, opts) {
+    opts = opts || {};
+    const headers = Object.assign({ 'X-TGCloud-Token': TOKEN }, opts.headers || {});
+    let body = opts.body;
+    if (body && typeof body !== 'string') {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(body);
+    }
+    const res = await fetch(path, { method: opts.method || 'GET', headers, body });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (_) {}
+    if (!res.ok) {
+      throw new Error((data && data.error) || text || ('HTTP ' + res.status));
+    }
+    return data;
+  }
+
+  function badgeInfo(e) {
+    const b = e.sync_badge || 'local';
+    if (b === 'synced') return ['Synced' + (e.msg_id ? ' ' + e.msg_id : ''), 'ok'];
+    if (b === 'cloud_only') return ['Cloud Only' + (e.msg_id ? ' ' + e.msg_id : ''), 'warn'];
+    if (b === 'changed') return ['Changed', 'warn'];
+    if (b === 'queued') return ['Queued', 'accent'];
+    if (b === 'retry_pending') return ['Retry', 'warn'];
+    if (b === 'failed') return ['Failed', 'danger'];
+    if (b === 'folder_synced') return [e.folder_count + ' synced', 'ok'];
+    return ['Local', ''];
+  }
+
+  function jobStatusTone(st) {
+    return { Completed:'ok', Queued:'accent', Running:'warn', RetryPending:'warn', Failed:'danger' }[st] || '';
+  }
+
+  async function loadBoot() {
+    state.boot = await api('/api/state');
+    if (!state.boot.binary_ok) {
+      state.banner = 'Local Bot API binary not found. Run tools/build-local-bot-api.sh.';
+      state.bannerTone = 'danger';
+    } else if (!state.boot.configured) {
+      state.banner = 'Add your Telegram credentials in Settings to start backing up.';
+      state.bannerTone = 'warn';
+    } else {
+      state.banner = '';
+    }
+    if (!state.currentDir && state.boot.home_dir) state.currentDir = state.boot.home_dir;
+  }
+
+  async function loadBrowse(dir) {
+    if (dir != null) state.currentDir = dir;
+    state.view = 'local';
+    state.error = '';
+    const qs = new URLSearchParams({
+      path: state.currentDir,
+      hidden: state.showHidden ? '1' : '0',
+      q: state.query,
+      sort: state.sortBy,
+      asc: state.sortAsc ? '1' : '0'
+    });
+    try {
+      const data = await api('/api/browse?' + qs);
+      state.currentDir = data.path;
+      state.breadcrumbs = data.breadcrumbs || [];
+      state.entries = data.entries || [];
+    } catch (err) {
+      state.entries = [];
+      state.error = err.message;
+    }
+    render();
+  }
+
+  async function loadVault() {
+    state.view = 'vault';
+    state.activePlace = 'vault';
+    state.error = '';
+    const qs = new URLSearchParams({
+      cat: state.vaultCategory,
+      q: state.query,
+      sort: state.sortBy,
+      asc: state.sortAsc ? '1' : '0',
+      offset: '0',
+      limit: String(state.vaultLimit)
+    });
+    try {
+      const data = await api('/api/vault?' + qs);
+      state.entries = data.entries || [];
+      state.vaultStats = data.stats || null;
+      state.vaultTotal = data.total || 0;
+    } catch (err) {
+      state.entries = [];
+      state.error = err.message;
+    }
+    render();
+  }
+
+  async function refreshView() {
+    await loadBoot();
+    if (state.view === 'vault') await loadVault();
+    else await loadBrowse(state.currentDir);
+  }
+
+  async function openTransfers() {
+    state.drawer = 'transfers';
+    render();
+    try {
+      const [_, d] = await Promise.all([loadBoot(), api('/api/jobs')]);
+      state.jobs = d.jobs || [];
+    } catch (e) { toast(e.message, 'danger'); }
+    render();
+  }
+  async function doUploadPending() {
+    state.busy = 'Uploading pending...';
+    render();
+    try {
+      const r = await api('/api/backup', { method: 'POST', body: { paths: [], pending_only: true } });
+      toast('Uploading ' + r.queued + ' pending file(s)...', 'accent');
+      state.busy = '';
+      if (r.op_id) pollOp(r.op_id);
+      await openTransfers();
+    } catch (e) {
+      state.busy = '';
+      toast(e.message, 'danger');
+      render();
+    }
+  }
+  async function doQueueManualPath() {
+    const p = (state.manualPath || '').trim();
+    if (!p) { toast('Enter a local file or folder path first.', 'warn'); return; }
+    state.busy = 'Queuing...';
+    render();
+    try {
+      const r = await api('/api/backup', { method: 'POST', body: { paths: [p] } });
+      state.manualPath = '';
+      toast('Queued ' + r.queued + ' file(s) and started upload.', 'ok');
+      state.busy = '';
+      if (r.op_id) pollOp(r.op_id);
+      await openTransfers();
+    } catch (e) {
+      state.busy = '';
+      toast(e.message, 'danger');
+      render();
+    }
+  }
+  async function openAutoBackup() {
+    state.drawer = 'autobackup';
+    render();
+    try { state.watch = await api('/api/watch'); } catch (e) { toast(e.message, 'danger'); }
+    render();
+  }
+  async function openSettings() {
+    state.drawer = 'settings';
+    render();
+    try { state.settings = await api('/api/settings'); } catch (e) { toast(e.message, 'danger'); }
+    render();
+  }
+  function openPreview(entry) {
+    state.drawer = 'preview';
+    state.preview = entry;
+    state.previewUrl = '';
+    state.streamUrl = '';
+    state.streamTitle = '';
+    render();
+  }
+  function closeDrawer() {
+    state.drawer = null;
+    state.preview = null;
+    render();
+  }
+
+  async function pollOp(id) {
+    if (!id) return;
+    state.activeOpId = id;
+    const tick = async () => {
+      if (state.activeOpId !== id) return;
+      try {
+        const op = await api('/api/op?id=' + encodeURIComponent(id));
+        if (op.done) {
+          state.activeOpId = '';
+          state.busy = '';
+          if (op.kind === 'restore') {
+            if (op.failed === 0) toast('Restored ' + op.restored + ' file(s) (SHA-256 verified).', 'ok');
+            else if (op.restored > 0) toast('Restored ' + op.restored + ', failed ' + op.failed + (op.error ? ': ' + op.error : ''), 'warn');
+            else toast('Restore failed: ' + (op.error || 'unknown error'), 'danger');
+          } else {
+            toast(op.message || 'Finished.', op.ok === false ? 'danger' : 'ok');
+          }
+          await refreshView();
+          return;
+        }
+      } catch (_) {}
+      setTimeout(tick, 1200);
+    };
+    setTimeout(tick, 800);
+  }
+
+  function toggleSelect(path) {
+    if (state.selected.has(path)) state.selected.delete(path);
+    else state.selected.add(path);
+    render();
+  }
+  function toggleSelectAll() {
+    const all = state.entries.length > 0 && state.entries.every(e => state.selected.has(e.path));
+    if (all) state.selected.clear();
+    else state.entries.forEach(e => state.selected.add(e.path));
+    render();
+  }
+
+  async function doBackupSelected() {
+    const paths = Array.from(state.selected);
+    if (!paths.length) return;
+    state.busy = 'Backing up...';
+    render();
+    try {
+      const r = await api('/api/backup', { method: 'POST', body: { paths } });
+      state.selected.clear();
+      toast('Backup started (' + r.queued + ' file(s)).', 'ok');
+      state.busy = '';
+      openTransfers();
+      if (r.op_id) pollOp(r.op_id);
+      setTimeout(refreshView, 1500);
+    } catch (e) {
+      state.busy = '';
+      toast(e.message, 'danger');
+      render();
+    }
+  }
+
+  async function doRestore(paths, chooseFolder) {
+    if (!paths.length) return;
+    let dest = '';
+    if (chooseFolder) {
+      try {
+        const picked = await api('/api/pick', { method: 'POST', body: { kind: 'folder', initial_dir: state.currentDir } });
+        if (!picked.paths || !picked.paths.length) return;
+        dest = picked.paths[0];
+      } catch (e) { toast(e.message, 'danger'); return; }
+    }
+    state.busy = 'Restoring...';
+    render();
+    try {
+      const body = dest ? { paths, dest } : { paths };
+      const r = await api('/api/restore', { method: 'POST', body });
+      state.selected.clear();
+      toast('Restoring ' + r.count + ' file(s)...', 'accent');
+      pollOp(r.op_id);
+    } catch (e) {
+      state.busy = '';
+      toast(e.message, 'danger');
+    }
+    render();
+  }
+
+  async function startStream(entry) {
+    state.busy = 'Starting stream...';
+    render();
+    try {
+      const r = await api('/api/stream', { method: 'POST', body: { path: entry.path } });
+      state.streamUrl = r.url;
+      state.streamTitle = entry.name;
+      toast('Streaming from Telegram.', 'ok');
+    } catch (e) {
+      toast(e.message, 'danger');
+    }
+    state.busy = '';
+    render();
+  }
+
+  async function stopStream() {
+    try { await api('/api/stream/stop', { method: 'POST' }); } catch (_) {}
+    state.streamUrl = '';
+    state.streamTitle = '';
+    render();
+  }
+
+  async function saveWatch(next) {
+    try {
+      state.watch = await api('/api/watch', { method: 'POST', body: next });
+      render();
+    } catch (e) { toast(e.message, 'danger'); }
+  }
+
+  function renderHeader() {
+    const b = state.boot || {};
+    const due = b.summary ? (b.summary.queued + b.summary.retry_pending) : 0;
+    const watchOn = b.watch_enabled && (b.watch_state === 'watching' || b.watch_state === 'uploading');
+    return '<header class="topbar">' +
+      '<div class="brand"><div class="logo">' + ICONS.cloud + '</div>' +
+      '<div><div class="brand-title">TGCloud</div><div class="brand-sub">Local Bot API · 127.0.0.1</div></div></div>' +
+      (!b.binary_ok && state.boot ? '<span class="badge danger">Binary Missing</span>' : '') +
+      (state.busy ? '<span class="spin-pill"><span class="spinner"></span>' + esc(state.busy) + '</span>' : '') +
+      (state.streamTitle ? '<span class="badge ok">Streaming: ' + esc(state.streamTitle) + '</span><button class="btn ghost sm" data-act="stop-stream">Stop</button>' : '') +
+      '<div class="spacer"></div>' +
+      '<button class="btn sm" ' + (state.busy ? 'disabled' : '') + ' data-act="verify-settings">' + (state.busy === 'Verifying...' ? 'Working...' : 'Verify') + '</button>' +
+      '<button class="btn sm ' + (watchOn ? 'active' : '') + '" data-act="open-auto">' + (watchOn ? 'Auto-Backup (On)' : 'Auto-Backup') + '</button>' +
+      '<button class="btn sm" data-act="open-transfers">Transfers' + (due ? ' (' + due + ')' : '') + '</button>' +
+      '<button class="btn sm" data-act="open-settings">Settings</button>' +
+      '<button class="icon-btn" title="Toggle theme" data-act="toggle-theme">' + (theme === 'dark' ? ICONS.sun : ICONS.moon) + '</button>' +
+      '</header>';
+  }
+
+  function renderSidebar() {
+    const b = state.boot || { places: [], summary: { queued:0, running:0, retry_pending:0, completed:0, failed:0 }, backed_up_bytes: 0 };
+    const s = b.summary;
+    const total = s.queued + s.running + s.retry_pending + s.completed + s.failed;
+    const pct = total ? Math.round((s.completed / total) * 100) : 0;
+    const localPlaces = (b.places || []).filter(p => !p.is_vault);
+    const placeRows = localPlaces.map(p => {
+      const act = state.view === 'local' && state.activePlace === p.id;
+      return '<button class="nav-item ' + (act ? 'active' : '') + '" data-act="place" data-id="' + esc(p.id) + '" data-path="' + esc(p.path) + '">' +
+        (p.id === 'home' ? ICONS.home : ICONS.folder) + '<span>' + esc(p.label) + '</span></button>';
+    }).join('');
+    const vaultAct = state.view === 'vault';
+    const dotCls = !b.binary_ok ? 'danger' : (state.busy ? 'accent' : 'ok');
+    const autoTxt = b.watch_enabled ? ('Auto: ' + (b.watch_state === 'watching' ? 'Watching' : b.watch_state) + ' · ' + (b.watch_targets || 0) + ' path(s)') : 'Auto: Off';
+    return '<aside class="sidebar">' +
+      '<div class="sec-label">Places</div>' + placeRows +
+      '<div class="divider"></div>' +
+      '<div class="sec-label">Telegram</div>' +
+      '<button class="nav-item ' + (vaultAct ? 'active' : '') + '" data-act="open-vault">' + ICONS.vault + '<span>Telegram Vault</span>' +
+      (s.completed ? '<span class="count">' + s.completed + '</span>' : '') + '</button>' +
+      '<div class="storage-card">' +
+      '<div class="storage-top"><span class="k">Backed Up</span><span class="v">' + fmtBytes(b.backed_up_bytes) + '</span></div>' +
+      '<div class="prog-track"><div class="prog-fill" style="width:' + pct + '%"></div></div>' +
+      '<div class="storage-meta">' + s.completed + ' synced · ' + (s.queued + s.retry_pending) + ' pending · ' + s.failed + ' failed</div>' +
+      '<div class="srv-line"><span class="dot ' + dotCls + '"></span><span>' + esc(autoTxt) + '</span></div>' +
+      '</div></aside>';
+  }
+
+  function renderCrumbs() {
+    const canUp = state.view === 'vault' ? state.vaultCategory !== 'all' : state.breadcrumbs.length > 1;
+    let body = '';
+    if (state.view === 'vault') {
+      const st = state.vaultStats;
+      if (state.vaultCategory === 'all') {
+        body = '<strong>Telegram Vault</strong>' + (st ? ' <span class="badge ok">' + st.total_count + ' files · ' + fmtBytes(st.total_bytes) + '</span>' : '');
+      } else {
+        body = '<button class="btn ghost sm" data-act="vault-cat" data-cat="all">Telegram Vault</button>' +
+          '<span class="crumb-sep">›</span><span class="btn sm">' + esc(catLabel(state.vaultCategory)) + '</span>' +
+          ' <span class="badge ok">' + state.vaultTotal + ' files</span>';
+      }
+    } else {
+      body = state.breadcrumbs.map((c, i) => {
+        const last = i === state.breadcrumbs.length - 1;
+        return (i ? '<span class="crumb-sep">›</span>' : '') +
+          '<button class="btn ' + (last ? '' : 'ghost ') + 'sm" data-act="dir" data-path="' + esc(c.path) + '">' + esc(c.label) + '</button>';
+      }).join('');
+    }
+    const isWatched = state.view === 'local' && state.boot && (state.boot.watched_paths || []).includes(state.currentDir);
+    const watchBtn = state.view === 'local' && state.currentDir ? (isWatched
+      ? '<span class="badge ok">Auto-Backed Up</span>'
+      : '<button class="btn ghost sm" data-act="watch-here">+ Auto-Backup</button>') : '';
+    return '<div class="crumbs-row">' +
+      '<button class="icon-btn" title="Up" ' + (canUp ? '' : 'disabled') + ' data-act="nav-up">' + ICONS.up + '</button>' +
+      '<div class="crumbs">' + body + '</div><div class="spacer"></div>' +
+      watchBtn +
+      '<button class="btn ghost sm" ' + (state.busy ? 'disabled' : '') + ' data-act="add-files">Add Files...</button>' +
+      '<button class="btn ghost sm" data-act="refresh">' + ICONS.refresh + ' Refresh</button></div>';
+  }
+
+  function catLabel(c) {
+    return { all:'All', images:'Images', videos:'Videos', documents:'Documents', audio:'Audio', archives:'Archives', other:'Other', cloud_only:'Cloud Only' }[c] || c;
+  }
+  function catChip(c) {
+    return { images:'image', videos:'video', documents:'document', audio:'audio', archives:'archive', cloud_only:'archive' }[c] || 'other';
+  }
+
+  function renderToolbar() {
+    const sortLabel = { name:'Name', size:'Size', modified:'Modified' }[state.sortBy];
+    return '<div class="toolbar">' +
+      '<div class="search-wrap">' + ICONS.search +
+      '<input id="search-in" class="input" placeholder="Filter files in this view..." value="' + esc(state.query) + '">' +
+      (state.query ? '<button class="search-clear" data-act="clear-q">×</button>' : '') + '</div>' +
+      '<button class="btn sm" data-act="cycle-sort">Sort: ' + sortLabel + '</button>' +
+      '<button class="btn sm" data-act="toggle-dir">' + (state.sortAsc ? '↑' : '↓') + '</button>' +
+      (state.view === 'local' ? '<button class="btn sm ' + (state.showHidden ? 'active' : '') + '" data-act="toggle-hidden">Hidden</button>' : '') +
+      '<div class="seg"><button class="' + (state.viewMode === 'list' ? 'active' : '') + '" data-act="view-mode" data-mode="list">List</button>' +
+      '<button class="' + (state.viewMode === 'grid' ? 'active' : '') + '" data-act="view-mode" data-mode="grid">Grid</button></div></div>';
+  }
+
+  function renderVaultStrip() {
+    if (state.view !== 'vault' || !state.vaultStats) return '';
+    const st = state.vaultStats;
+    const items = [
+      ['all', st.total_count], ['images', st.images_count], ['videos', st.videos_count],
+      ['documents', st.documents_count], ['audio', st.audio_count], ['archives', st.archives_count]
+    ];
+    if (st.other_count > 0 || state.vaultCategory === 'other') items.push(['other', st.other_count]);
+    if (st.cloud_only_count > 0 || state.vaultCategory === 'cloud_only') items.push(['cloud_only', st.cloud_only_count]);
+    return '<div class="cat-strip">' + items.map(([k, n]) =>
+      '<button class="btn sm ' + (state.vaultCategory === k ? 'primary' : '') + '" data-act="vault-cat" data-cat="' + k + '">' + catLabel(k) + ' (' + n + ')</button>'
+    ).join('') + '</div>';
+  }
+
+  function renderVaultCards() {
+    if (state.view !== 'vault' || state.vaultCategory !== 'all' || state.query.trim() || !state.vaultStats) return '';
+    const st = state.vaultStats;
+    const list = [
+      ['images', st.images_count, st.images_bytes],
+      ['videos', st.videos_count, st.videos_bytes],
+      ['documents', st.documents_count, st.documents_bytes],
+      ['audio', st.audio_count, st.audio_bytes],
+      ['archives', st.archives_count, st.archives_bytes],
+      ['other', st.other_count, st.other_bytes],
+      ['cloud_only', st.cloud_only_count, st.cloud_only_bytes]
+    ].filter(x => x[1] > 0);
+    if (!list.length) return '';
+    return '<div class="sec-label" style="padding:2px 2px 6px">Categories</div><div class="cat-cards">' +
+      list.map(([k, n, b]) =>
+        '<button class="cat-card" data-act="vault-cat" data-cat="' + k + '">' +
+        '<div class="chip lg ' + catChip(k) + '">' + (k === 'cloud_only' ? '↓' : chipLabel(catChip(k))) + '</div>' +
+        '<div><div class="title">' + catLabel(k) + '</div><div class="sub">' + n + (n === 1 ? ' file' : ' files') + ' · ' + fmtBytes(b) + '</div></div></button>'
+      ).join('') + '</div><div class="sec-label" style="padding:2px 2px 6px">All Backed-Up Files</div>';
+  }
+
+  function renderViewport() {
+    if (state.error) {
+      return '<div class="viewport"><div class="empty"><span class="badge danger">Access Error</span><div>' + esc(state.error) + '</div><button class="btn sm" data-act="refresh">Retry</button></div></div>';
+    }
+    const cards = renderVaultCards();
+    if (!state.entries.length) {
+      const msg = state.query ? ('No files match "' + state.query + '".') : (state.view === 'vault' ? 'No backed-up files here yet.' : 'This folder is empty.');
+      return '<div class="viewport">' + cards + '<div class="empty"><div>' + esc(msg) + '</div>' +
+        (state.query ? '<button class="btn sm" data-act="clear-q">Clear filter</button>' : '') + '</div></div>';
+    }
+    const allSel = state.entries.every(e => state.selected.has(e.path));
+    const someSel = !allSel && state.entries.some(e => state.selected.has(e.path));
+    let body = '';
+    if (state.viewMode === 'list') {
+      const rows = state.entries.map((e, idx) => {
+        const sel = state.selected.has(e.path);
+        const [bl, bt] = badgeInfo(e);
+        return '<tr class="' + (sel ? 'selected' : '') + '">' +
+          '<td class="col-cb"><input type="checkbox" data-cb="' + idx + '" ' + (sel ? 'checked' : '') + '></td>' +
+          '<td><div class="name-cell" data-open="' + idx + '"><div class="chip ' + esc(e.category) + '">' + chipLabel(e.category) + '</div>' +
+          '<span class="name-text ' + (e.is_dir ? 'dir' : '') + '" title="' + esc(e.name) + '">' + esc(e.name) + '</span></div></td>' +
+          '<td class="col-size muted">' + (e.is_dir ? '—' : fmtBytes(e.size)) + '</td>' +
+          '<td class="col-mod muted">' + fmtRel(e.modified_ns) + '</td>' +
+          '<td class="col-status"><div class="status-cell">' +
+          (!e.is_dir ? '<button class="btn ghost sm" data-preview="' + idx + '">View</button>' : '') +
+          '<span class="badge ' + bt + '">' + esc(bl) + '</span></div></td></tr>';
+      }).join('');
+      body = '<div class="table-box"><table><thead><tr>' +
+        '<th class="col-cb"><input id="sel-all-cb" type="checkbox" ' + (allSel ? 'checked' : '') + ' title="Select all"></th>' +
+        '<th>Name</th><th class="col-size">Size</th><th class="col-mod">Modified</th><th class="col-status">Telegram Sync</th>' +
+        '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+    } else {
+      const grid = state.entries.map((e, idx) => {
+        const sel = state.selected.has(e.path);
+        const [bl, bt] = badgeInfo(e);
+        const showThumb = !e.is_dir && e.sync_badge !== 'cloud_only' && (e.category === 'image' || e.category === 'video');
+        const chipHtml = '<div class="chip lg ' + esc(e.category) + '">' + chipLabel(e.category) + '</div>';
+        const thumbHtml = showThumb
+          ? '<div class="card-thumb" data-fallback="' + esc(e.category) + '"><img loading="lazy" decoding="async" src="' + thumbUrl(e.path) + '" alt="' + esc(e.name) + '"></div>'
+          : '<div class="card-thumb">' + chipHtml + '</div>';
+        return '<div class="card ' + (sel ? 'selected' : '') + '">' +
+          '<div class="card-top"><input type="checkbox" data-cb="' + idx + '" ' + (sel ? 'checked' : '') + '><span class="badge ' + bt + '">' + esc(bl) + '</span></div>' +
+          '<div class="card-body" data-open="' + idx + '">' + thumbHtml +
+          '<div class="card-name" title="' + esc(e.name) + '">' + esc(e.name) + '</div>' +
+          '<div class="card-meta">' + (e.is_dir ? 'Folder' : (fmtBytes(e.size) + ' · ' + fmtRel(e.modified_ns))) + '</div></div></div>';
+      }).join('');
+      body = '<div class="grid-head"><label style="display:flex;align-items:center;gap:7px;cursor:pointer"><input id="sel-all-cb" type="checkbox" ' + (allSel ? 'checked' : '') + '> Select all</label></div>' +
+        '<div class="grid">' + grid + '</div>';
+    }
+    const pager = (state.view === 'vault' && state.entries.length < state.vaultTotal)
+      ? '<div class="pager"><span>Showing ' + state.entries.length + ' of ' + state.vaultTotal + ' files</span>' +
+        '<button class="btn sm" data-act="load-more">Load ' + Math.min(PAGE_SIZE, state.vaultTotal - state.entries.length) + ' More</button></div>' : '';
+    const v = '<div class="viewport" id="vp">' + cards + body + pager + '</div>';
+    setTimeout(() => {
+      const cb = document.getElementById('sel-all-cb');
+      if (cb) cb.indeterminate = someSel;
+    }, 0);
+    return v;
+  }
+
+  function renderSelBar() {
+    const count = state.selected.size;
+    if (!count) return '';
+    const selEntries = state.entries.filter(e => state.selected.has(e.path));
+    const restorable = selEntries.filter(e => !e.is_dir && e.has_backup).length;
+    const uploadable = state.view === 'local' ? selEntries.filter(e => e.sync_badge !== 'cloud_only').length : 0;
+    const totalBytes = selEntries.reduce((a, e) => a + (e.is_dir ? 0 : (e.size || 0)), 0);
+    const restorePrimary = state.view === 'vault' || (uploadable === 0 && restorable > 0);
+    return '<div class="sel-bar">' +
+      '<span class="badge accent">' + count + ' selected</span>' +
+      '<span class="meta">' + fmtBytes(totalBytes) + '</span>' +
+      '<div class="spacer"></div>' +
+      '<button class="btn ghost sm" data-act="clear-sel">Clear</button>' +
+      (restorePrimary
+        ? '<button class="btn sm" ' + (restorable ? '' : 'disabled') + ' data-act="restore-orig">Restore to Original</button>' +
+          '<button class="btn primary sm" ' + (restorable ? '' : 'disabled') + ' data-act="restore-dir">Restore to Folder…</button>'
+        : (restorable ? '<button class="btn sm" data-act="restore-dir">Restore to Folder…</button>' : '') +
+          '<button class="btn primary sm" data-act="backup-sel">Back Up to Telegram</button>') +
+      '</div>';
+  }
+
+  function renderDrawer() {
+    if (!state.drawer) return '';
+    let title = '', body = '', foot = '';
+    if (state.drawer === 'preview' && state.preview) {
+      const e = state.preview;
+      const [bl, bt] = badgeInfo(e);
+      title = 'Preview';
+      const isCloudOnly = e.sync_badge === 'cloud_only';
+      const isMedia = e.category === 'video' || e.category === 'audio';
+      let stage = '<div class="chip xl ' + esc(e.category) + '">' + chipLabel(e.category) + '</div>';
+      if (!isCloudOnly) {
+        const u = fileUrl(e.path);
+        if (e.category === 'image') stage = '<img src="' + u + '" alt="' + esc(e.name) + '">';
+        else if (e.category === 'video') stage = '<video controls preload="metadata" src="' + u + '"></video>';
+        else if (e.category === 'audio') stage = '<audio controls src="' + u + '"></audio>';
+        else if (e.category === 'pdf') stage = '<iframe src="' + u + '"></iframe>';
+      } else if (state.previewUrl && e.category === 'image') {
+        stage = '<img src="' + esc(state.previewUrl) + '" alt="' + esc(e.name) + '">';
+      } else if (state.streamUrl && e.category === 'video') {
+        stage = '<video controls autoplay src="' + esc(state.streamUrl) + '"></video>';
+      } else if (state.streamUrl && e.category === 'audio') {
+        stage = '<audio controls autoplay src="' + esc(state.streamUrl) + '"></audio>';
+      }
+      body = '<div style="display:flex;align-items:center;gap:10px">' +
+        '<div class="chip lg ' + esc(e.category) + '">' + chipLabel(e.category) + '</div>' +
+        '<div style="flex:1;min-width:0"><div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(e.name) + '</div>' +
+        '<div class="note">' + fmtBytes(e.size) + ' · ' + esc(e.path) + '</div></div>' +
+        '<span class="badge ' + bt + '">' + esc(bl) + '</span></div>' +
+        '<div class="preview-stage">' + stage + '</div>' +
+        (isCloudOnly ? '<div class="note">Missing locally — backed up in Telegram. Restore to original location or any folder.</div>' : '');
+      foot = (isCloudOnly && e.has_backup ? '<button class="btn primary sm" data-act="pv-restore-orig">Restore</button>' : '') +
+        (e.has_backup ? '<button class="btn ' + (isCloudOnly ? '' : 'primary ') + 'sm" data-act="pv-restore-dir">Restore to…</button>' : '') +
+        (isCloudOnly && e.category === 'image' && e.has_backup ? '<button class="btn sm" data-act="pv-load-img">Load Image</button>' : '') +
+        (isCloudOnly && isMedia && e.has_backup ? '<button class="btn sm" data-act="pv-stream">Stream</button>' : '') +
+        '<div class="spacer"></div><button class="btn ghost sm" data-act="close-drawer">Close</button>';
+    } else if (state.drawer === 'transfers') {
+      title = 'Transfers & Queue';
+      const sm = (state.boot && state.boot.summary) || { queued: 0, running: 0, retry_pending: 0, completed: 0, failed: 0 };
+      const pendingCount = Number(sm.queued || 0) + Number(sm.retry_pending || 0);
+      const pillsHtml = '<span class="badge danger">Queued ' + (sm.queued || 0) + '</span>' +
+        '<span class="badge warn">Retry ' + (sm.retry_pending || 0) + '</span>' +
+        '<span class="badge ok">Synced ' + (sm.completed || 0) + '</span>' +
+        '<span class="badge danger">Failed ' + (sm.failed || 0) + '</span>';
+      const rows = (state.jobs || []).map(j =>
+        '<div class="job-row"><div class="job-top"><span class="job-name">' + esc(j.file_name) + '</span>' +
+        '<span class="badge ' + jobStatusTone(j.status) + '">' + esc(j.status) + '</span></div>' +
+        '<div class="job-meta">' + fmtBytes(j.file_size) + ' · ' + (j.telegram_message_id ? ('msg ' + j.telegram_message_id) : 'pending') + ' · tries ' + j.attempt_count + '</div>' +
+        (j.last_error ? '<div class="job-err">' + esc(j.last_error) + '</div>' : '') + '</div>'
+      ).join('');
+      body = '<div id="tx-pills" style="display:flex;gap:6px;flex-wrap:wrap">' + pillsHtml + '</div>' +
+        '<div style="display:flex;gap:8px;align-items:center">' +
+        '<button class="btn primary sm" data-act="upload-pending"' + (pendingCount === 0 ? ' disabled' : '') + '>Upload Pending (' + pendingCount + ')</button>' +
+        '<button class="btn sm" data-act="refresh-transfers">Refresh</button>' +
+        '<div class="spacer"></div>' +
+        '<button class="btn ghost sm" data-act="close-drawer">Close</button></div>' +
+        '<div style="display:flex;gap:8px;align-items:center">' +
+        '<input id="manual-queue-in" class="input" placeholder="Add file path manually..." value="' + esc(state.manualPath || '') + '">' +
+        '<button class="btn sm" data-act="queue-manual">Queue</button></div>' +
+        '<div id="tx-list" style="display:flex;flex-direction:column;gap:8px">' + (rows || '<div class="note">No backup jobs recorded yet.</div>') + '</div>';
+      foot = '';
+    } else if (state.drawer === 'autobackup') {
+      title = 'Auto-Backup';
+      const w = state.watch;
+      if (!w) {
+        body = '<div class="note">Loading Auto-Backup settings…</div>';
+      } else {
+        const targets = (w.targets || []).map((t, i) =>
+          '<div class="target-row">' +
+          '<button class="switch ' + (t.enabled ? 'on' : '') + '" data-act="w-toggle" data-i="' + i + '" title="Pause / resume"></button>' +
+          '<span class="target-path" title="' + esc(t.path) + '">' + esc(t.path) + '</span>' +
+          '<button class="icon-btn" data-act="w-rm" data-i="' + i + '" title="Stop watching">×</button></div>'
+        ).join('');
+        const svc = w.service_state || 'not_installed';
+        const svcBtns = svc === 'not_installed'
+          ? '<button class="btn primary sm" data-act="w-svc" data-svc="install">Enable Background Service</button>'
+          : svc === 'active'
+            ? '<button class="btn sm" data-act="w-svc" data-svc="stop">Stop Service</button><button class="btn ghost sm" data-act="w-svc" data-svc="uninstall">Uninstall</button>'
+            : svc === 'inactive'
+              ? '<button class="btn primary sm" data-act="w-svc" data-svc="start">Start Service</button><button class="btn ghost sm" data-act="w-svc" data-svc="uninstall">Uninstall</button>'
+              : '<span class="note">Run <code>tgcloud watch run</code> manually.</span>';
+        body = '<div class="panel-card"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+          '<span class="badge ' + (w.daemon_state === 'watching' ? 'ok' : (w.daemon_state === 'uploading' ? 'accent' : '')) + '">' + esc(w.daemon_state || 'stopped') + '</span>' +
+          '<span class="badge">Service: ' + esc(svc.replace('_',' ')) + '</span>' +
+          '<span class="badge">Uploaded: ' + (w.uploaded_count || 0) + '</span></div>' +
+          (w.last_error ? '<div class="job-err">' + esc(w.last_error) + '</div>' : '') +
+          '<div style="display:flex;gap:8px;align-items:center">' + svcBtns + '</div></div>' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;padding:4px 0"><strong>Auto-Backup Enabled</strong>' +
+          '<button class="switch ' + (w.enabled ? 'on' : '') + '" data-act="w-enabled"></button></div>' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" data-act="w-add-dir">+ Watch Folder…</button>' +
+          '<button class="btn sm" data-act="w-add-file">+ Watch File…</button>' +
+          (state.view === 'local' && state.currentDir ? '<button class="btn ghost sm" data-act="watch-here-drawer">+ Current</button>' : '') + '</div>' +
+          '<div>' + (targets || '<div class="note">No paths watched yet. Add a folder or file to back up changes automatically.</div>') + '</div>' +
+          '<div class="note">Waits 3s after writes settle, ignores temp/build files, stops the local Bot API server after 60s idle, and keeps Telegram backups (Cloud Only) on local delete.</div>';
+      }
+      foot = '<div class="spacer"></div><button class="btn ghost sm" data-act="close-drawer">Done</button>';
+    } else if (state.drawer === 'settings') {
+      title = 'Settings';
+      const s = state.settings;
+      if (!s) {
+        body = '<div class="note">Loading settings…</div>';
+      } else {
+        body = '<div class="note">Loopback only (127.0.0.1). Existing secrets stay hidden and are never returned.</div>' +
+          '<div style="display:flex;gap:8px">' +
+          '<span class="badge ' + (s.has_api_hash ? 'ok' : 'warn') + '">API Hash: ' + (s.has_api_hash ? 'Set' : 'Missing') + '</span>' +
+          '<span class="badge ' + (s.has_bot_token ? 'ok' : 'warn') + '">Bot Token: ' + (s.has_bot_token ? 'Set' : 'Missing') + '</span></div>' +
+          '<div class="field"><label>Private Channel ID (e.g. -100…)</label><input id="set-ch" class="input" value="' + esc(s.channel_id) + '"></div>' +
+          '<div class="field"><label>Telegram API ID</label><input id="set-aid" class="input" value="' + esc(s.api_id || '') + '"></div>' +
+          '<div class="field"><label>API Hash (write-only; leave blank to keep current)</label><input id="set-hash" class="input" type="password" autocomplete="off" placeholder="Leave blank to keep existing"></div>' +
+          '<div class="field"><label>Bot Token (write-only; leave blank to keep current)</label><input id="set-tok" class="input" type="password" autocomplete="off" placeholder="Leave blank to keep existing"></div>' +
+          '<div class="panel-card"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+          '<span class="note">Cache: <strong>' + fmtBytes(s.cache_bytes || 0) + '</strong></span>' +
+          '<div class="spacer"></div>' +
+          '<button class="btn sm" data-act="clear-cache">Clear Cache</button>' +
+          '<button class="btn ghost sm" data-act="open-data-dir">Open Data Folder</button></div></div>' +
+          '<button class="btn ghost sm" style="align-self:flex-start" data-act="toggle-adv">' + (state.advancedOpen ? 'Advanced ▾' : 'Advanced ▸') + '</button>' +
+          (state.advancedOpen ? '<div class="panel-card">' +
+            '<div class="field"><label>Local Port (0 = auto)</label><input id="set-port" class="input" value="' + esc(s.port || 0) + '"></div>' +
+            '<div class="field"><label>Data Folder</label><div class="field-row"><input id="set-data" class="input" value="' + esc(s.data_dir) + '"><button class="btn sm" data-act="pick-data">Browse…</button></div></div>' +
+            '<div class="field"><label>Cache Folder</label><div class="field-row"><input id="set-temp" class="input" value="' + esc(s.temp_dir) + '"><button class="btn sm" data-act="pick-temp">Browse…</button></div></div>' +
+            '<div style="display:flex"><button class="btn ghost sm" data-act="reset-storage">Reset Defaults</button></div></div>' : '');
+      }
+      foot = '<button class="btn primary sm" data-act="save-settings">Save Settings</button>' +
+        '<button class="btn sm" data-act="verify-settings">Verify</button>' +
+        '<div class="spacer"></div><button class="btn ghost sm" data-act="close-drawer">Done</button>';
+    }
+    return '<div class="scrim" data-act="scrim"><div class="drawer" data-stop="1">' +
+      '<div class="drawer-head"><h2>' + title + '</h2><div class="spacer"></div><button class="icon-btn" data-act="close-drawer">' + ICONS.close + '</button></div>' +
+      '<div class="drawer-body">' + body + '</div>' +
+      (foot ? '<div class="drawer-foot">' + foot + '</div>' : '') + '</div></div>';
+  }
+
+  function render() {
+    const root = document.getElementById('root');
+    const searchEl = document.getElementById('search-in');
+    const keepFocus = searchEl && document.activeElement === searchEl;
+    const caret = keepFocus ? searchEl.selectionStart : 0;
+
+    const shownTxt = state.view === 'vault' && state.entries.length < state.vaultTotal
+      ? ('Showing ' + state.entries.length + ' of ' + state.vaultTotal + ' items')
+      : (state.entries.length + ' items');
+    const bannerHtml = state.banner
+      ? '<div class="banner ' + state.bannerTone + '"><span style="flex:1">' + esc(state.banner) + '</span>' +
+        '<button class="btn ghost sm" data-act="dismiss-banner">×</button></div>' : '';
+
+    root.innerHTML = renderHeader() +
+      '<div class="workspace">' + renderSidebar() +
+      '<main class="main">' + bannerHtml + renderCrumbs() + renderToolbar() + renderVaultStrip() +
+      renderViewport() + renderSelBar() +
+      '<div class="footer"><span>' + shownTxt + '</span><span>Loopback 127.0.0.1</span></div>' +
+      '</main></div>' + renderDrawer();
+
+    if (keepFocus) {
+      const n = document.getElementById('search-in');
+      if (n) { n.focus(); n.setSelectionRange(caret, caret); }
+    }
+  }
+
+  document.addEventListener('click', async ev => {
+    const stop = ev.target.closest('[data-stop]');
+    const btn = ev.target.closest('[data-act],[data-open],[data-preview],[data-cb]');
+    if (!btn) {
+      if (ev.target.dataset && ev.target.dataset.act === 'scrim') closeDrawer();
+      return;
+    }
+    if (btn.id === 'sel-all-cb') return;
+    if (btn.dataset.cb != null) return;
+    if (btn.dataset.preview != null) {
+      openPreview(state.entries[Number(btn.dataset.preview)]);
+      return;
+    }
+    if (btn.dataset.open != null) {
+      const e = state.entries[Number(btn.dataset.open)];
+      if (e.is_dir) { state.selected.clear(); loadBrowse(e.path); }
+      else openPreview(e);
+      return;
+    }
+    const act = btn.dataset.act;
+    if (act === 'scrim' && !stop) { closeDrawer(); return; }
+    if (act === 'close-drawer') { closeDrawer(); return; }
+    if (act === 'toggle-theme') {
+      theme = theme === 'dark' ? 'light' : 'dark';
+      document.documentElement.dataset.theme = theme;
+      localStorage.setItem('tgcloud_theme', theme);
+      render(); return;
+    }
+    if (act === 'dismiss-banner') { state.banner = ''; render(); return; }
+    if (act === 'place') { state.activePlace = btn.dataset.id; state.selected.clear(); loadBrowse(btn.dataset.path); return; }
+    if (act === 'open-vault') { state.vaultCategory = 'all'; state.vaultLimit = PAGE_SIZE; state.selected.clear(); loadVault(); return; }
+    if (act === 'dir') { state.selected.clear(); loadBrowse(btn.dataset.path); return; }
+    if (act === 'nav-up') {
+      if (state.view === 'vault') { state.vaultCategory = 'all'; state.vaultLimit = PAGE_SIZE; state.selected.clear(); loadVault(); }
+      else if (state.breadcrumbs.length > 1) { state.selected.clear(); loadBrowse(state.breadcrumbs[state.breadcrumbs.length - 2].path); }
+      return;
+    }
+    if (act === 'refresh') { refreshView(); return; }
+    if (act === 'clear-q') { state.query = ''; state.vaultLimit = PAGE_SIZE; refreshView(); return; }
+    if (act === 'cycle-sort') {
+      state.sortBy = { name:'size', size:'modified', modified:'name' }[state.sortBy];
+      state.vaultLimit = PAGE_SIZE; refreshView(); return;
+    }
+    if (act === 'toggle-dir') { state.sortAsc = !state.sortAsc; refreshView(); return; }
+    if (act === 'toggle-hidden') { state.showHidden = !state.showHidden; loadBrowse(state.currentDir); return; }
+    if (act === 'view-mode') { state.viewMode = btn.dataset.mode; localStorage.setItem('tgcloud_view', state.viewMode); render(); return; }
+    if (act === 'vault-cat') { state.vaultCategory = btn.dataset.cat; state.vaultLimit = PAGE_SIZE; state.selected.clear(); loadVault(); return; }
+    if (act === 'load-more') { state.vaultLimit += PAGE_SIZE; loadVault(); return; }
+    if (act === 'clear-sel') { state.selected.clear(); render(); return; }
+    if (act === 'backup-sel') { doBackupSelected(); return; }
+    if (act === 'restore-orig') { doRestore(Array.from(state.selected), false); return; }
+    if (act === 'restore-dir') { doRestore(Array.from(state.selected), true); return; }
+    if (act === 'pv-restore-orig' && state.preview) { doRestore([state.preview.path], false); return; }
+    if (act === 'pv-restore-dir' && state.preview) { doRestore([state.preview.path], true); return; }
+    if (act === 'pv-stream' && state.preview) { startStream(state.preview); return; }
+    if (act === 'pv-load-img' && state.preview) {
+      state.busy = 'Loading preview...'; render();
+      try {
+        const r = await api('/api/preview-image', { method: 'POST', body: { path: state.preview.path } });
+        state.previewUrl = fileUrl(r.path);
+        toast('Loaded image from Telegram Vault.', 'ok');
+      } catch (e) { toast(e.message, 'danger'); }
+      state.busy = ''; render(); return;
+    }
+    if (act === 'add-files') {
+      try {
+        const picked = await api('/api/pick', { method: 'POST', body: { kind: 'files', initial_dir: state.currentDir } });
+        if (picked.paths && picked.paths.length) {
+          state.busy = 'Backing up...'; render();
+          const r = await api('/api/backup', { method: 'POST', body: { paths: picked.paths } });
+          toast('Backup started (' + r.queued + ' file(s)).', 'ok');
+          state.busy = '';
+          openTransfers();
+          if (r.op_id) pollOp(r.op_id);
+          setTimeout(refreshView, 1500);
+        }
+      } catch (e) { state.busy = ''; toast(e.message, 'danger'); render(); }
+      return;
+    }
+    if (act === 'stop-stream') { stopStream(); return; }
+    if (act === 'open-transfers' || act === 'refresh-transfers') { openTransfers(); return; }
+    if (act === 'upload-pending') { doUploadPending(); return; }
+    if (act === 'queue-manual') { doQueueManualPath(); return; }
+    if (act === 'open-auto') { openAutoBackup(); return; }
+    if (act === 'open-settings') { openSettings(); return; }
+    if (act === 'toggle-adv') { state.advancedOpen = !state.advancedOpen; render(); return; }
+    if (act === 'watch-here' || act === 'watch-here-drawer') {
+      try {
+        await api('/api/watch', { method: 'POST', body: { action: 'add', path: state.currentDir } });
+        toast('Added folder to Auto-Backup.', 'ok');
+        await loadBoot();
+        if (act === 'watch-here-drawer') state.watch = await api('/api/watch');
+        render();
+      } catch (e) { toast(e.message, 'danger'); }
+      return;
+    }
+    if (act === 'w-enabled' && state.watch) { await saveWatch({ action: 'set_enabled', enabled: !state.watch.enabled }); await loadBoot(); render(); return; }
+    if (act === 'w-toggle' && state.watch) { const t = state.watch.targets[Number(btn.dataset.i)]; await saveWatch({ action: 'toggle', path: t.path }); return; }
+    if (act === 'w-rm' && state.watch) { const t = state.watch.targets[Number(btn.dataset.i)]; await saveWatch({ action: 'remove', path: t.path }); await loadBoot(); render(); return; }
+    if (act === 'w-add-dir' || act === 'w-add-file') {
+      try {
+        const picked = await api('/api/pick', { method: 'POST', body: { kind: act === 'w-add-dir' ? 'folder' : 'file', initial_dir: state.currentDir } });
+        if (picked.paths && picked.paths.length) {
+          await saveWatch({ action: 'add', path: picked.paths[0] });
+          await loadBoot(); render();
+        }
+      } catch (e) { toast(e.message, 'danger'); }
+      return;
+    }
+    if (act === 'w-svc') {
+      try {
+        await api('/api/watch/service', { method: 'POST', body: { action: btn.dataset.svc } });
+        state.watch = await api('/api/watch');
+        toast('Service updated.', 'ok');
+        render();
+      } catch (e) { toast(e.message, 'danger'); }
+      return;
+    }
+    if (act === 'pick-data' || act === 'pick-temp') {
+      try {
+        const id = act === 'pick-data' ? 'set-data' : 'set-temp';
+        const cur = document.getElementById(id).value;
+        const picked = await api('/api/pick', { method: 'POST', body: { kind: 'folder', initial_dir: cur } });
+        if (picked.paths && picked.paths.length) document.getElementById(id).value = picked.paths[0];
+      } catch (e) { toast(e.message, 'danger'); }
+      return;
+    }
+    if (act === 'clear-cache') {
+      try {
+        const r = await api('/api/cache/clear', { method: 'POST' });
+        if (state.settings) state.settings.cache_bytes = r.cache_bytes;
+        toast('Cleared ' + fmtBytes(r.freed) + ' of cached files.', 'ok');
+        render();
+      } catch (e) { toast(e.message, 'danger'); }
+      return;
+    }
+    if (act === 'open-data-dir') {
+      try {
+        await api('/api/open-data-dir', { method: 'POST' });
+      } catch (e) { toast(e.message, 'danger'); }
+      return;
+    }
+    if (act === 'reset-storage' && state.settings) {
+      const pEl = document.getElementById('set-port');
+      const dEl = document.getElementById('set-data');
+      const tEl = document.getElementById('set-temp');
+      if (pEl) pEl.value = '0';
+      if (dEl) dEl.value = state.settings.default_data_dir || '';
+      if (tEl) tEl.value = state.settings.default_temp_dir || '';
+      toast('Storage defaults restored. Click Save Settings to persist.', 'accent');
+      return;
+    }
+    if (act === 'save-settings') {
+      const val = id => { const el = document.getElementById(id); return el ? el.value : ''; };
+      const body = {
+        channel_id: val('set-ch'),
+        api_id: Number(val('set-aid') || 0),
+        api_hash: val('set-hash'),
+        bot_token: val('set-tok'),
+        port: state.advancedOpen ? Number(val('set-port') || 0) : (state.settings.port || 0),
+        data_dir: state.advancedOpen ? val('set-data') : state.settings.data_dir,
+        temp_dir: state.advancedOpen ? val('set-temp') : state.settings.temp_dir
+      };
+      try {
+        state.settings = await api('/api/settings', { method: 'POST', body });
+        toast('Settings saved privately.', 'ok');
+        await loadBoot(); render();
+      } catch (e) { toast(e.message, 'danger'); }
+      return;
+    }
+    if (act === 'verify-settings') {
+      state.busy = 'Verifying...'; render();
+      try {
+        const r = await api('/api/verify', { method: 'POST' });
+        toast(r.message || 'Verified.', r.ok ? 'ok' : 'danger');
+      } catch (e) { toast(e.message, 'danger'); }
+      state.busy = ''; render(); return;
+    }
+  });
+
+  document.addEventListener('error', ev => {
+    const t = ev.target;
+    if (t && t.tagName === 'IMG' && t.parentElement && t.parentElement.classList.contains('card-thumb')) {
+      const cat = t.parentElement.dataset.fallback || 'other';
+      t.parentElement.innerHTML = '<div class="chip lg ' + esc(cat) + '">' + chipLabel(cat) + '</div>';
+    }
+  }, true);
+
+  document.addEventListener('change', ev => {
+    if (ev.target.id === 'sel-all-cb') { toggleSelectAll(); return; }
+    if (ev.target.dataset && ev.target.dataset.cb != null) {
+      const e = state.entries[Number(ev.target.dataset.cb)];
+      if (e) toggleSelect(e.path);
+    }
+  });
+
+  let searchTimer = null;
+  document.addEventListener('input', ev => {
+    if (ev.target.id === 'search-in') {
+      state.query = ev.target.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => { state.vaultLimit = PAGE_SIZE; if (state.view === 'vault') loadVault(); else loadBrowse(state.currentDir); }, 160);
+    }
+    if (ev.target.id === 'manual-queue-in') {
+      state.manualPath = ev.target.value;
+    }
+  });
+
+  document.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter' && ev.target && ev.target.id === 'manual-queue-in') {
+      ev.preventDefault();
+      doQueueManualPath();
+      return;
+    }
+    if (ev.key === 'Escape') {
+      if (state.drawer) closeDrawer();
+      else if (state.selected.size) { state.selected.clear(); render(); }
+    }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'a') {
+      const tag = (document.activeElement && document.activeElement.tagName) || '';
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA') { ev.preventDefault(); toggleSelectAll(); }
+    }
+  });
+
+  setInterval(() => { api('/api/ping').catch(() => {}); }, 5000);
+  setInterval(async () => {
+    if (state.drawer === 'transfers') {
+      try {
+        const [_, d] = await Promise.all([loadBoot(), api('/api/jobs')]);
+        state.jobs = d.jobs || [];
+        const active = document.activeElement && document.activeElement.id === 'manual-queue-in';
+        if (active) {
+          const pillsEl = document.getElementById('tx-pills');
+          const listEl = document.getElementById('tx-list');
+          const sm = (state.boot && state.boot.summary) || { queued: 0, retry_pending: 0, completed: 0, failed: 0 };
+          if (pillsEl) {
+            pillsEl.innerHTML = '<span class="badge danger">Queued ' + (sm.queued || 0) + '</span>' +
+              '<span class="badge warn">Retry ' + (sm.retry_pending || 0) + '</span>' +
+              '<span class="badge ok">Synced ' + (sm.completed || 0) + '</span>' +
+              '<span class="badge danger">Failed ' + (sm.failed || 0) + '</span>';
+          }
+          if (listEl) {
+            listEl.innerHTML = (state.jobs || []).map(j =>
+              '<div class="job-row"><div class="job-top"><span class="job-name">' + esc(j.file_name) + '</span>' +
+              '<span class="badge ' + jobStatusTone(j.status) + '">' + esc(j.status) + '</span></div>' +
+              '<div class="job-meta">' + fmtBytes(j.file_size) + ' · ' + (j.telegram_message_id ? ('msg ' + j.telegram_message_id) : 'pending') + ' · tries ' + j.attempt_count + '</div>' +
+              (j.last_error ? '<div class="job-err">' + esc(j.last_error) + '</div>' : '') + '</div>'
+            ).join('') || '<div class="note">No backup jobs recorded yet.</div>';
+          }
+        } else {
+          render();
+        }
+      } catch (_) {}
+    }
+  }, 4000);
+
+  (async () => {
+    if (!TOKEN) {
+      document.getElementById('root').innerHTML = '<div style="padding:48px;text-align:center;color:var(--muted)">Missing session token. Open the URL printed by <code>tgcloud web</code>.</div>';
+      return;
+    }
+    try {
+      await loadBoot();
+      await loadBrowse(state.currentDir);
+    } catch (e) {
+      document.getElementById('root').innerHTML = '<div style="padding:48px;text-align:center;color:var(--danger)">' + esc(e.message) + '</div>';
+    }
+  })();
+})();
+</script>
+</body>
+</html>
+"#
+}

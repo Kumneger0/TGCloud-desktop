@@ -1,0 +1,51 @@
+namespace tgcloud
+
+test "web UI serves HTML without token and rejects unauthorized or cross-host API calls" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-web-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let sample = td.join("hello.txt")?
+        std.sys.Fs.write(sample, std.bytes.of_str("0123456789abcdef"))?
+
+        let token = "deadbeefcafebabe0123456789abcdef"
+        let st_shared = std.sync.Shared.new_mutex(WebState.new(token, 43210u16, td.path()))
+        let st_cleanup = std.sync.Shared.share(st_shared)
+        defer std.sync.Shared.release_mutex(move st_cleanup)
+
+        provide { WebApp(st_shared) } {
+            let root = http.call(.Get, "/")
+            assert root.status == 200
+            assert root.content_type.contains("text/html")
+
+            let no_tok = http.call(.Get, "/api/state")
+            assert no_tok.status == 401
+
+            let bad_host = http.call(.Get, "/api/state", "Host: evil.example\r\nX-TGCloud-Token: $token\r\n")
+            assert bad_host.status == 403
+
+            let bad_origin = http.call(.Get, "/api/state", "Origin: https://evil.example\r\nX-TGCloud-Token: $token\r\n")
+            assert bad_origin.status == 403
+
+            let browse_ok = http.call(.Get, "/api/browse?path=${td.path()}", "Host: 127.0.0.1:43210\r\nX-TGCloud-Token: $token\r\n")
+            assert browse_ok.status == 200
+
+            let range_ok = http.call(.Get, "/api/file?path=$sample&t=$token", "Host: 127.0.0.1:43210\r\nRange: bytes=0-9\r\n")
+            assert range_ok.status == 206
+
+            let outside = http.call(.Get, "/api/file?path=/etc/passwd&t=$token", "Host: 127.0.0.1:43210\r\n")
+            assert outside.status == 403
+
+            let settings = http.call(.Get, "/api/settings", "Host: 127.0.0.1:43210\r\nX-TGCloud-Token: $token\r\n")
+            assert settings.status == 200
+            match settings.body {
+                .Text(txt) => {
+                    assert txt.contains("has_api_hash")
+                    assert !txt.contains("api_hash\"")
+                }
+                _ => ()
+            }
+        }
+        std.sync.Shared.release_mutex(move st_shared)
+    }
+}
