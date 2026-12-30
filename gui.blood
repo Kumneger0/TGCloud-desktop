@@ -1850,10 +1850,13 @@ priv fn draw_header(s: GuiState, mut v: ui.View<GuiMsg>) {
         }
         if !s.binary_ok {
             ui.kit.badge(mut v, "bin_badge", "Binary Missing", .Danger, if s.dark_mode { .Dark } else { .Light })
+        } else if s.busy {
+            v.row("hdr_loading", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                ui.kit.spinner(mut v, "hdr_spin", 14.0, t.accent)
+                v.text("hdr_busy_txt", s.server_status, sub_st)
+            }
         } else if s.verified_bot is .Some(_) {
             ui.kit.badge(mut v, "bin_badge", "Verified", .Ok, if s.dark_mode { .Dark } else { .Light })
-        } else {
-            ui.kit.badge(mut v, "bin_badge", "Bot API Ready", .Accent, if s.dark_mode { .Dark } else { .Light })
         }
         v.space()
         if s.active_stream_title is .Some(sname) {
