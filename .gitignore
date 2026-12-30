@@ -1,6 +1,8 @@
 # Build and vendored binaries
 .build/
 vendor/telegram-bot-api/
+vendor/tdlib/
+dist/
 target/
 tgcloud
 

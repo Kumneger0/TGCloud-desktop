@@ -1,0 +1,330 @@
+namespace tgcloud
+
+/// C-ABI binding to TDLib's official JSON interface (`libtdjson.so`).
+/// Only four stateless functions are imported; all JSON handling stays in pure Blood.
+pub extern service TdJson {
+    fn create_client_id() -> i32 = "td_create_client_id"
+    fn send(client_id: i32, request: std.ffi.CStr) = "td_send"
+    fn receive(timeout: f64) -> Option<std.ffi.CStr> = "td_receive"
+    fn execute(request: std.ffi.CStr) -> Option<std.ffi.CStr> = "td_execute"
+}
+
+/// Errors produced while talking to TDLib over `TdJson`.
+@derive(Eq, Show)
+pub enum TdError {
+    AuthFailed { message: str }
+    RequestFailed { code: i64, message: str }
+    Timeout { detail: str }
+    InvalidJson { detail: str }
+    Io { message: str }
+}
+
+/// Snapshot of a TDLib `file` object returned by `getRemoteFile` or `downloadFile`.
+@derive(Eq, Show)
+pub struct TdFileInfo {
+    pub id: i32
+    pub size: u64
+    pub expected_size: u64
+    pub local_path: str
+    pub download_offset: u64
+    pub downloaded_prefix_size: u64
+    pub is_downloading_completed: bool
+}
+
+/// Active bot-authenticated TDLib client used exclusively for streaming/fetching
+/// Telegram Vault files without touching the Local Bot API server's persistent store.
+pub linear struct TdStreamClient {
+    priv client_id: i32
+    priv next_extra: u64 = 1
+    priv secrets: Vec<str>
+}
+
+priv fn redact_td(text: str, secrets: [str]) -> str {
+    redact_secrets(text, secrets)
+}
+
+priv fn td_send_json(client_id: i32, json: str, secrets: [str]) needs { TdJson } fails { TdError } {
+    provide { std.mem.Arena } {
+        let cstr = std.ffi.CStr.from_str(json) catch {
+            std.Malformed { .. } => fail TdError.InvalidJson {
+                detail: redact_td("TDLib request contains embedded NUL byte", secrets)
+            }
+        }
+        TdJson.send(client_id, cstr)
+    }
+}
+
+priv fn td_receive_json(timeout_s: f64) -> Option<str> needs { TdJson } {
+    let cstr_opt = TdJson.receive(timeout_s)
+    match cstr_opt {
+        .Some(cstr) => {
+            let owned = std.ffi.CStr.to_str(cstr) catch {
+                std.Malformed { .. } => return .None
+            }
+            .Some(owned)
+        }
+        .None => .None
+    }
+}
+
+priv fn td_execute_json(json: str, secrets: [str]) -> Option<str> needs { TdJson } fails { TdError } {
+    provide { std.mem.Arena } {
+        let cstr = std.ffi.CStr.from_str(json) catch {
+            std.Malformed { .. } => fail TdError.InvalidJson {
+                detail: redact_td("TDLib execute request contains embedded NUL byte", secrets)
+            }
+        }
+        match TdJson.execute(cstr) {
+            .Some(res) => {
+                let owned = std.ffi.CStr.to_str(res) catch {
+                    std.Malformed { .. } => return .None
+                }
+                .Some(owned)
+            }
+            .None => .None
+        }
+    }
+}
+
+priv fn json_q(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn parse_td_error(raw: str, secrets: [str]) -> (i64, str) {
+    let bytes: [u8] = raw
+    try {
+        let cur = std.json.Cursor.new(bytes)
+        let code = cur.opt_i64("code")? ?? 0
+        let msg = cur.opt_str("message")? ?? "TDLib error"
+        (code, redact_td(msg, secrets))
+    } catch {
+        std.json.Bad { .. } => (0, redact_td("TDLib returned an error response", secrets))
+    }
+}
+
+priv fn parse_td_type(raw: str) -> Option<str> {
+    let bytes: [u8] = raw
+    let cur = std.json.Cursor.new(bytes)
+    (try cur.opt_str("@type")).ok() ?? .None
+}
+
+priv fn parse_td_extra(raw: str) -> Option<str> {
+    let bytes: [u8] = raw
+    let cur = std.json.Cursor.new(bytes)
+    (try cur.opt_str("@extra")).ok() ?? .None
+}
+
+priv fn parse_td_auth_state_type(raw: str) -> Option<str> {
+    let bytes: [u8] = raw
+    try {
+        let state = std.json.Cursor.new(bytes).field("authorization_state")?
+        state.opt_str("@type")?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn parse_td_client_id(raw: str) -> Option<i32> {
+    let bytes: [u8] = raw
+    let cur = std.json.Cursor.new(bytes)
+    let id_opt = (try cur.opt_i64("@client_id")).ok() ?? .None
+    match id_opt {
+        .Some(v) => .Some(v.to_i32())
+        .None => .None
+    }
+}
+
+priv fn parse_td_file_info(raw: str, secrets: [str]) -> TdFileInfo fails { TdError } {
+    let bytes: [u8] = raw
+    try {
+        let cur = std.json.Cursor.new(bytes)
+        let id = cur.field("id")?.as_i64()?.to_i32()
+        let size_i = cur.opt_i64("size")? ?? 0
+        let exp_i = cur.opt_i64("expected_size")? ?? 0
+        let local = cur.field("local")?
+        let local_path = local.opt_str("path")? ?? ""
+        let off_i = local.opt_i64("download_offset")? ?? 0
+        let pref_i = local.opt_i64("downloaded_prefix_size")? ?? 0
+        let done = local.opt_bool("is_downloading_completed")? ?? false
+        TdFileInfo {
+            id
+            size: if size_i > 0 { size_i.to_u64() } else { 0 }
+            expected_size: if exp_i > 0 { exp_i.to_u64() } else { 0 }
+            local_path
+            download_offset: if off_i > 0 { off_i.to_u64() } else { 0 }
+            downloaded_prefix_size: if pref_i > 0 { pref_i.to_u64() } else { 0 }
+            is_downloading_completed: done
+        }
+    } catch {
+        std.json.Bad { .. } => fail TdError.InvalidJson {
+            detail: redact_td("TDLib file response missing required fields", secrets)
+        }
+    }
+}
+
+/// Builds the JSON payload for `setTdlibParameters`.
+pub fn build_td_params_json(
+    api_id: i64,
+    api_hash: str,
+    db_dir: str,
+    files_dir: str,
+) -> str {
+    "{\"@type\":\"setTdlibParameters\",\"use_test_dc\":false,\"database_directory\":${json_q(db_dir)},\"files_directory\":${json_q(files_dir)},\"database_encryption_key\":\"\",\"use_file_database\":true,\"use_chat_info_database\":false,\"use_message_database\":false,\"use_secret_chats\":false,\"api_id\":$api_id,\"api_hash\":${json_q(api_hash)},\"system_language_code\":\"en\",\"device_model\":\"TGCloud Linux\",\"system_version\":\"Linux\",\"application_version\":\"0.1.0\"}"
+}
+
+/// Builds the JSON payload for `getRemoteFile`.
+pub fn build_get_remote_file_json(remote_file_id: str, extra: str) -> str {
+    "{\"@type\":\"getRemoteFile\",\"remote_file_id\":${json_q(remote_file_id)},\"file_type\":{\"@type\":\"fileTypeDocument\"},\"@extra\":${json_q(extra)}}"
+}
+
+/// Builds the JSON payload for `downloadFile` with explicit byte range.
+pub fn build_download_file_json(file_id: i32, offset: u64, limit: u64, extra: str) -> str {
+    "{\"@type\":\"downloadFile\",\"file_id\":$file_id,\"priority\":32,\"offset\":$offset,\"limit\":$limit,\"synchronous\":true,\"@extra\":${json_q(extra)}}"
+}
+
+/// Opens a bot-authenticated TDLib session using isolated temporary storage directories.
+pub fn TdStreamClient.open(
+    api_id: i64,
+    api_hash: std.Redacted<str>,
+    bot_token: std.Redacted<str>,
+    db_dir: str,
+    files_dir: str,
+    timeout_ms: u64 = 20_000,
+) -> TdStreamClient needs { TdJson, std.sys.Fs, std.sys.Clock } fails { TdError } {
+    let secrets: Vec<str> = [api_hash.expose().to_owned(), bot_token.expose().to_owned()]
+    std.sys.Fs.make_dir_all(db_dir) catch {
+        std.sys.IoError { kind, .. } => fail TdError.Io {
+            message: redact_td("failed to create TDLib database dir '$db_dir': $kind", secrets.view_of())
+        }
+    }
+    std.sys.Fs.make_dir_all(files_dir) catch {
+        std.sys.IoError { kind, .. } => fail TdError.Io {
+            message: redact_td("failed to create TDLib files dir '$files_dir': $kind", secrets.view_of())
+        }
+    }
+
+    let _ = td_execute_json("{\"@type\":\"setLogVerbosityLevel\",\"new_verbosity_level\":1}", secrets.view_of())?
+    let client_id = TdJson.create_client_id()
+    td_send_json(client_id, "{\"@type\":\"getAuthorizationState\"}", secrets.view_of())?
+
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            let _ = try td_send_json(client_id, "{\"@type\":\"close\"}", secrets.view_of())
+            fail TdError.Timeout {
+                detail: "TDLib bot authorization timed out after ${timeout_ms}ms"
+            }
+        }
+        let msg_opt = td_receive_json(0.25)
+        let .Some(msg) = msg_opt else { continue }
+        if parse_td_client_id(msg) is .Some(cid) && cid != client_id { continue }
+
+        let kind = parse_td_type(msg) ?? ""
+        if kind == "error" {
+            let (code, emsg) = parse_td_error(msg, secrets.view_of())
+            let _ = try td_send_json(client_id, "{\"@type\":\"close\"}", secrets.view_of())
+            fail TdError.AuthFailed { message: "TDLib error $code: $emsg" }
+        }
+        if kind == "updateAuthorizationState" {
+            let state = parse_td_auth_state_type(msg) ?? ""
+            match state {
+                "authorizationStateWaitTdlibParameters" => {
+                    let params = build_td_params_json(api_id, api_hash.expose(), db_dir, files_dir)
+                    td_send_json(client_id, params, secrets.view_of())?
+                }
+                "authorizationStateWaitPhoneNumber" => {
+                    let auth_req = "{\"@type\":\"checkAuthenticationBotToken\",\"token\":${json_q(bot_token.expose())}}"
+                    td_send_json(client_id, auth_req, secrets.view_of())?
+                }
+                "authorizationStateReady" => {
+                    return TdStreamClient {
+                        client_id
+                        next_extra: 1
+                        secrets: move secrets
+                    }
+                }
+                "authorizationStateClosing" | "authorizationStateClosed" => {
+                    fail TdError.AuthFailed { message: "TDLib session closed during authorization" }
+                }
+                _ => continue
+            }
+        }
+    }
+}
+
+priv fn wait_for_file_response(
+    c: TdStreamClient,
+    extra: str,
+    timeout_ms: u64,
+) -> TdFileInfo needs { TdJson, std.sys.Clock } fails { TdError } {
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            fail TdError.Timeout {
+                detail: "TDLib request '$extra' timed out after ${timeout_ms}ms"
+            }
+        }
+        let msg_opt = td_receive_json(0.25)
+        let .Some(msg) = msg_opt else { continue }
+        if parse_td_client_id(msg) is .Some(cid) && cid != c.client_id { continue }
+        let msg_extra = parse_td_extra(msg) ?? ""
+        if msg_extra != extra { continue }
+        let kind = parse_td_type(msg) ?? ""
+        if kind == "error" {
+            let (code, emsg) = parse_td_error(msg, c.secrets.view_of())
+            fail TdError.RequestFailed { code, message: emsg }
+        }
+        if kind == "file" {
+            return parse_td_file_info(msg, c.secrets.view_of())?
+        }
+        fail TdError.InvalidJson {
+            detail: "unexpected TDLib response type '$kind' for '$extra'"
+        }
+    }
+}
+
+/// Resolves a Bot API `file_id` (`remote_file_id`) into a TDLib numeric file handle and metadata.
+pub fn TdStreamClient.resolve_remote_file(
+    mut c: TdStreamClient,
+    remote_file_id: str,
+    timeout_ms: u64 = 20_000,
+) -> TdFileInfo needs { TdJson, std.sys.Clock } fails { TdError } {
+    let extra = "req-${c.next_extra}"
+    c.next_extra += 1
+    let req = build_get_remote_file_json(remote_file_id, extra)
+    td_send_json(c.client_id, req, c.secrets.view_of())?
+    wait_for_file_response(c, extra, timeout_ms)?
+}
+
+/// Downloads `[offset, offset + limit)` synchronously into TDLib's local cache file.
+/// Passing `limit == 0` downloads the full file.
+pub fn TdStreamClient.download_range(
+    mut c: TdStreamClient,
+    file_id: i32,
+    offset: u64,
+    limit: u64,
+    timeout_ms: u64 = 30_000,
+) -> TdFileInfo needs { TdJson, std.sys.Clock } fails { TdError } {
+    let extra = "req-${c.next_extra}"
+    c.next_extra += 1
+    let req = build_download_file_json(file_id, offset, limit, extra)
+    td_send_json(c.client_id, req, c.secrets.view_of())?
+    wait_for_file_response(c, extra, timeout_ms)?
+}
+
+/// Closes the TDLib client cleanly and waits briefly for `authorizationStateClosed`.
+pub fn TdStreamClient.close(move c: TdStreamClient) needs { TdJson, std.sys.Clock } {
+    let TdStreamClient { client_id, secrets, .. } = move c
+    let _ = try td_send_json(client_id, "{\"@type\":\"close\"}", secrets.view_of())
+    let deadline_ns = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Clock.now() < deadline_ns {
+        let msg_opt = td_receive_json(0.1)
+        let .Some(msg) = msg_opt else { break }
+        if parse_td_client_id(msg) is .Some(cid) && cid != client_id { continue }
+        if (parse_td_type(msg) ?? "") == "updateAuthorizationState" {
+            if (parse_td_auth_state_type(msg) ?? "") == "authorizationStateClosed" {
+                break
+            }
+        }
+    }
+}

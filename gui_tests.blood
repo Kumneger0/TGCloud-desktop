@@ -140,6 +140,20 @@ test "draw_gui renders A1 Cloud Drive list, grid, vault, drawers, and light them
         s.settings_open = false
         s.dark_mode = false
         let _ = scene.step_host_with(s, mut win, draw_gui)
+
+        // Preview drawer with cloud-only Vault video and active stream badge
+        s.dark_mode = true
+        s.preview_open = true
+        s.preview_title = "clip.mp4"
+        s.preview_category = .Video
+        s.preview_size = 5_242_880
+        s.preview_badge = .Synced { msg_id: 42 }
+        s.preview_file_id = .Some("BQAC_VIDEO_1")
+        s.preview_local_exists = false
+        s.preview_note = "Ready to stream over 127.0.0.1"
+        s.active_stream_url = .Some("http://127.0.0.1:45678/stream/tok")
+        s.active_stream_title = .Some("clip.mp4")
+        let _ = scene.step_host_with(s, mut win, draw_gui)
     }
     assert s.jobs.len() == 2
 }

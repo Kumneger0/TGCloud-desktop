@@ -1,0 +1,53 @@
+namespace tgcloud
+
+test "parse_range_header handles closed, open, suffix, clamped, and invalid ranges" {
+    assert parse_range_header("bytes=0-1023", 4096) == .Ok(ResolvedRange { start: 0, end: 1023, is_partial: true })
+    assert parse_range_header("bytes=1024-", 4096) == .Ok(ResolvedRange { start: 1024, end: 4095, is_partial: true })
+    assert parse_range_header("bytes=-512", 4096) == .Ok(ResolvedRange { start: 3584, end: 4095, is_partial: true })
+    assert parse_range_header("bytes=100-999999", 4096) == .Ok(ResolvedRange { start: 100, end: 4095, is_partial: true })
+    assert parse_range_header("bytes=-999999", 100) == .Ok(ResolvedRange { start: 0, end: 99, is_partial: true })
+    assert parse_range_header("bytes=4096-5000", 4096) is .Err(_)
+    assert parse_range_header("bytes=500-100", 4096) is .Err(_)
+    assert parse_range_header("bytes=0-10", 0) is .Err(_)
+    assert parse_range_header("items=0-10", 100) is .Err(_)
+}
+
+test "parse_http_stream_request parses GET, HEAD, and case-insensitive Range header" {
+    let raw_get = "GET /stream/tok123 HTTP/1.1\r\nHost: 127.0.0.1\r\nrange: bytes=0-511\r\n\r\n"
+    let (m, p, r) = match parse_http_stream_request(raw_get) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            ("", "", Option<str>.None)
+        }
+    }
+    assert m == "GET"
+    assert p == "/stream/tok123"
+    assert r == .Some("bytes=0-511")
+
+    let raw_head = "HEAD /stream/abc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    let (hm, hp, hr) = match parse_http_stream_request(raw_head) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            ("", "", Option<str>.None)
+        }
+    }
+    assert hm == "HEAD"
+    assert hp == "/stream/abc"
+    assert hr == .None
+}
+
+test "infer_mime_type and format_stream_headers emit valid HTTP responses" {
+    assert infer_mime_type("movie.MP4") == "video/mp4"
+    assert infer_mime_type("clip.mkv") == "video/x-matroska"
+    assert infer_mime_type("track.flac") == "audio/flac"
+    assert infer_mime_type("photo.webp") == "image/webp"
+    assert infer_mime_type("archive.bin") == "application/octet-stream"
+
+    let hdr = format_stream_headers(206, "Partial Content", "video/mp4", 0, 511, 2048, true)
+    assert hdr.contains("HTTP/1.1 206 Partial Content\r\n")
+    assert hdr.contains("Accept-Ranges: bytes\r\n")
+    assert hdr.contains("Content-Range: bytes 0-511/2048\r\n")
+    assert hdr.contains("Content-Length: 512\r\n")
+}

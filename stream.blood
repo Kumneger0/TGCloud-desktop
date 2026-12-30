@@ -1,0 +1,609 @@
+namespace tgcloud
+
+/// Chunk size pulled per TDLib `downloadFile` call while streaming over loopback HTTP.
+pub const STREAM_CHUNK_BYTES: u64 = 524_288
+
+/// Parsed HTTP `Range: bytes=...` request header.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64
+    pub end_opt: Option<u64>
+}
+
+/// Concrete inclusive byte range `[start, end]` resolved against a file's total size.
+@derive(Copy, Eq, Show)
+pub struct ResolvedRange {
+    pub start: u64
+    pub end: u64
+    pub is_partial: bool
+}
+
+/// Parsed loopback HTTP/1.1 streaming request.
+@derive(Eq, Show)
+pub struct HttpStreamRequest {
+    pub method: str
+    pub path: str
+    pub range: Option<ByteRange>
+}
+
+/// Parses an HTTP `Range` header value against `total_size`.
+/// Supports closed (`bytes=0-1023`), open-ended (`bytes=1024-`), and suffix (`bytes=-512`).
+pub fn parse_range_header(value: str, total_size: u64) -> Result<ResolvedRange, str> {
+    if total_size == 0 {
+        return .Err("empty resource")
+    }
+    let trimmed = value.trim()
+    let lower = ascii_lower_str(trimmed)
+    if !std.text.starts_with(lower, "bytes=") {
+        return .Err("unsupported range unit")
+    }
+    let spec = trimmed[6..].trim()
+    if spec.contains(",") {
+        return .Err("multi-range requests are not supported")
+    }
+    let dash = spec.find_from("-", 0) catch {
+        NotFound => return .Err("malformed range header")
+    }
+    let start_s = spec[0..dash].trim()
+    let end_s = spec[(dash + 1)..].trim()
+
+    if start_s.is_empty() {
+        if end_s.is_empty() {
+            return .Err("malformed suffix range")
+        }
+        let suffix = std.num.parse_u64(end_s) catch {
+            std.Malformed { .. } | std.Overflow => return .Err("invalid suffix length")
+        }
+        if suffix == 0 {
+            return .Err("zero suffix length")
+        }
+        let start = if suffix >= total_size { 0 } else { total_size - suffix }
+        return .Ok(ResolvedRange { start, end: total_size - 1, is_partial: true })
+    }
+
+    let start = std.num.parse_u64(start_s) catch {
+        std.Malformed { .. } | std.Overflow => return .Err("invalid range start")
+    }
+    if start >= total_size {
+        return .Err("range start beyond end of file")
+    }
+    let end = if end_s.is_empty() {
+        total_size - 1
+    } else {
+        let raw_end = std.num.parse_u64(end_s) catch {
+            std.Malformed { .. } | std.Overflow => return .Err("invalid range end")
+        }
+        if raw_end < start {
+            return .Err("range end before start")
+        }
+        if raw_end >= total_size { total_size - 1 } else { raw_end }
+    }
+    .Ok(ResolvedRange { start, end, is_partial: true })
+}
+
+priv fn parse_raw_byte_range(value: str) -> Option<ByteRange> {
+    let trimmed = value.trim()
+    let lower = ascii_lower_str(trimmed)
+    if !std.text.starts_with(lower, "bytes=") {
+        return .None
+    }
+    let spec = trimmed[6..].trim()
+    let dash = spec.find_from("-", 0) catch {
+        NotFound => return .None
+    }
+    let start_s = spec[0..dash].trim()
+    let end_s = spec[(dash + 1)..].trim()
+    if start_s.is_empty() {
+        return .None
+    }
+    let start = (try std.num.parse_u64(start_s)).ok() ?? 0
+    let end_opt: Option<u64> = if end_s.is_empty() {
+        .None
+    } else {
+        (try std.num.parse_u64(end_s)).ok()
+    }
+    .Some(ByteRange { start, end_opt })
+}
+
+/// Parses an HTTP/1.1 request head into method, path, and optional `Range` header string.
+pub fn parse_http_stream_request(raw: str) -> Result<(str, str, Option<str>), str> {
+    let first_line = ""
+    let range_val: Option<str> = .None
+    let line_idx: u64 = 0
+    for line in raw.lines() {
+        let clean = line.trim()
+        if line_idx == 0 {
+            first_line = clean
+        } else if clean.is_empty() {
+            break
+        } else if std.text.starts_with(ascii_lower_str(clean), "range:") {
+            range_val = .Some(clean[6..].trim())
+        }
+        line_idx += 1
+    }
+    if first_line.is_empty() {
+        return .Err("empty HTTP request")
+    }
+    let sp1 = first_line.find_from(" ", 0) catch {
+        NotFound => return .Err("malformed request line")
+    }
+    let method = first_line[0..sp1].trim()
+    let rest = first_line[(sp1 + 1)..].trim()
+    let sp2 = rest.find_from(" ", 0) catch {
+        NotFound => rest.len()
+    }
+    let path = rest[0..sp2].trim()
+    if method.is_empty() || path.is_empty() {
+        return .Err("malformed request line")
+    }
+    .Ok((method, path, range_val))
+}
+
+/// Infers a MIME type from a filename extension for HTTP streaming responses.
+pub fn infer_mime_type(file_name: str) -> str {
+    let ext = std.path.extension(file_name) catch {
+        NotFound => return "application/octet-stream"
+    }
+    match ascii_lower_str(ext) {
+        "mp4" | "m4v" => "video/mp4"
+        "mkv" => "video/x-matroska"
+        "webm" => "video/webm"
+        "mov" => "video/quicktime"
+        "avi" => "video/x-msvideo"
+        "mp3" => "audio/mpeg"
+        "flac" => "audio/flac"
+        "ogg" | "opus" => "audio/ogg"
+        "wav" => "audio/wav"
+        "m4a" | "aac" => "audio/mp4"
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "webp" => "image/webp"
+        "gif" => "image/gif"
+        "pdf" => "application/pdf"
+        _ => "application/octet-stream"
+    }
+}
+
+/// Formats standard HTTP/1.1 streaming response headers with byte-range support.
+pub fn format_stream_headers(
+    status: u16,
+    reason: str,
+    mime: str,
+    start: u64,
+    end: u64,
+    total_size: u64,
+    is_partial: bool,
+) -> str {
+    let content_len = if total_size == 0 || end < start { 0 } else { (end - start) + 1 }
+    if is_partial {
+        "HTTP/1.1 $status $reason\r\nContent-Type: $mime\r\nAccept-Ranges: bytes\r\nContent-Range: bytes $start-$end/$total_size\r\nContent-Length: $content_len\r\nConnection: close\r\n\r\n"
+    } else {
+        "HTTP/1.1 $status $reason\r\nContent-Type: $mime\r\nAccept-Ranges: bytes\r\nContent-Length: $content_len\r\nConnection: close\r\n\r\n"
+    }
+}
+
+priv fn read_http_request_head(conn: std.os.Fd) -> Result<str, str> needs { std.sys.Net } {
+    let acc: Vec<u8> = []
+    let max_head: u64 = 16_384
+    while acc.len() < max_head {
+        let tmp = std.bytes.Bytes.with_capacity(2048)
+        let n = std.sys.Net.recv_upto(conn, mut tmp, 2048) catch {
+            std.sys.IoError { kind, .. } => return .Err("recv failed: $kind")
+        }
+        if n == 0 { break }
+        for b in tmp.view_of() {
+            acc.push(b)
+        }
+        let s = std.text.from_utf8_lossy(acc.view_of())
+        if s.contains("\r\n\r\n") || s.contains("\n\n") {
+            return .Ok(s)
+        }
+    }
+    if acc.len() == 0 {
+        return .Err("empty connection")
+    }
+    .Ok(std.text.from_utf8_lossy(acc.view_of()))
+}
+
+priv fn send_simple_http_error(conn: std.os.Fd, status: u16, reason: str, extra_hdr: str) needs { std.sys.Net } {
+    let body = "$status $reason\n"
+    let resp = "HTTP/1.1 $status $reason\r\nContent-Type: text/plain\r\n${extra_hdr}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let raw: [u8] = resp
+    let _ = try std.sys.Net.send(conn, raw)
+}
+
+priv fn cleanup_temp_tree(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+/// Runs a loopback-only HTTP/1.1 `Range` streaming server backed by TDLib `downloadFile`.
+/// Prints `READY http://127.0.0.1:<port>/stream/<auth_token>\n` to stdout once listening.
+pub fn serve_telegram_stream(
+    cfg: AppConfig,
+    remote_file_id: str,
+    file_name: str,
+    fallback_size: u64,
+    auth_token: str,
+    port: u16 = 0,
+    max_requests: u64 = 0,
+) needs { TdJson, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { TdError } {
+    let pid = std.sys.Process.pid()
+    let work_dir = std.path.join(cfg.server.temp_dir, "td-stream-$pid")
+    let db_dir = std.path.join(work_dir, "db")
+    let files_dir = std.path.join(work_dir, "files")
+    defer cleanup_temp_tree(work_dir)
+
+    let client = TdStreamClient.open(
+        cfg.server.api_id,
+        cfg.server.api_hash,
+        cfg.bot_token,
+        db_dir,
+        files_dir,
+        25_000,
+    )?
+    defer client.close()
+
+    let file_info = client.resolve_remote_file(remote_file_id, 25_000)?
+    let td_file_id = file_info.id
+    let total_size = if file_info.size > 0 {
+        file_info.size
+    } else if file_info.expected_size > 0 {
+        file_info.expected_size
+    } else {
+        fallback_size
+    }
+    let mime = infer_mime_type(file_name)
+    let expected_path = "/stream/$auth_token"
+
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+        port
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 }) catch {
+        std.sys.IoError { kind, .. } => fail TdError.Io { message: "failed to bind 127.0.0.1 stream server: $kind" }
+    }
+    defer {
+        let _ = try std.sys.Net.close(move listener)
+    }
+
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { kind, .. } => fail TdError.Io { message: "failed to read bound port: $kind" }
+    }
+    let ready_line = "READY http://127.0.0.1:$bound_port$expected_path\n"
+    let ready_bytes: [u8] = ready_line
+    let _ = try std.sys.Stdio.write_out(ready_bytes)
+
+    let served: u64 = 0
+    while max_requests == 0 || served < max_requests {
+        let conn = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => break
+        }
+        defer {
+            let _ = try std.sys.Net.close(move conn)
+        }
+        served += 1
+
+        let req_raw = match read_http_request_head(conn) {
+            .Ok(s) => s
+            .Err(_) => continue
+        }
+        let (method, path, range_opt) = match parse_http_stream_request(req_raw) {
+            .Ok(parts) => parts
+            .Err(_) => {
+                send_simple_http_error(conn, 400, "Bad Request", "")
+                continue
+            }
+        }
+        if path != expected_path {
+            send_simple_http_error(conn, 404, "Not Found", "")
+            continue
+        }
+        if method != "GET" && method != "HEAD" {
+            send_simple_http_error(conn, 405, "Method Not Allowed", "Allow: GET, HEAD\r\n")
+            continue
+        }
+        if total_size == 0 {
+            send_simple_http_error(conn, 404, "File Size Unknown", "")
+            continue
+        }
+        let resolved = match range_opt {
+            .Some(rv) => match parse_range_header(rv, total_size) {
+                .Ok(r) => r
+                .Err(_) => {
+                    send_simple_http_error(conn, 416, "Range Not Satisfiable", "Content-Range: bytes */$total_size\r\n")
+                    continue
+                }
+            }
+            .None => ResolvedRange { start: 0, end: total_size - 1, is_partial: false }
+        }
+        let headers = if resolved.is_partial {
+            format_stream_headers(206, "Partial Content", mime, resolved.start, resolved.end, total_size, true)
+        } else {
+            format_stream_headers(200, "OK", mime, resolved.start, resolved.end, total_size, false)
+        }
+        let hdr_bytes: [u8] = headers
+        let send_ok = (try std.sys.Net.send(conn, hdr_bytes)).is_ok()
+        if !send_ok || method == "HEAD" {
+            continue
+        }
+
+        let pos = resolved.start
+        while pos <= resolved.end {
+            let remaining = (resolved.end - pos) + 1
+            let step = if remaining > STREAM_CHUNK_BYTES { STREAM_CHUNK_BYTES } else { remaining }
+            let dl = client.download_range(td_file_id, pos, step, 30_000) catch {
+                TdError.Timeout { .. } | TdError.RequestFailed { .. } | TdError.AuthFailed { .. } | TdError.InvalidJson { .. } | TdError.Io { .. } => break
+            }
+            if dl.local_path.is_empty() {
+                break
+            }
+            let fd = std.sys.Fs.open(dl.local_path, .Read) catch {
+                std.sys.IoError { .. } => break
+            }
+            let buf = std.bytes.Bytes.with_capacity(step)
+            let got = std.sys.Fs.read_at(fd, pos, step, mut buf) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Fs.close_quiet(move fd)
+                    break
+                }
+            }
+            std.sys.Fs.close_quiet(move fd)
+            if got == 0 { break }
+            let sent_ok = (try std.sys.Net.send(conn, buf.view_of()[0..got])).is_ok()
+            if !sent_ok { break }
+            pos += got
+        }
+    }
+}
+
+/// Fetches a full cloud-only Telegram Vault file (e.g. an image preview) to `dest_path`
+/// via an isolated temporary TDLib session.
+pub fn fetch_telegram_file_to_path(
+    cfg: AppConfig,
+    remote_file_id: str,
+    dest_path: str,
+) -> str needs { TdJson, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { TdError } {
+    let pid = std.sys.Process.pid()
+    let work_dir = std.path.join(cfg.server.temp_dir, "td-fetch-$pid")
+    let db_dir = std.path.join(work_dir, "db")
+    let files_dir = std.path.join(work_dir, "files")
+    defer cleanup_temp_tree(work_dir)
+
+    let client = TdStreamClient.open(
+        cfg.server.api_id,
+        cfg.server.api_hash,
+        cfg.bot_token,
+        db_dir,
+        files_dir,
+        25_000,
+    )?
+    defer client.close()
+
+    let resolved = client.resolve_remote_file(remote_file_id, 25_000)?
+    let dl = client.download_range(resolved.id, 0, 0, 60_000)?
+    if dl.local_path.is_empty() {
+        fail TdError.Io { message: "TDLib completed download without returning a local path" }
+    }
+    if parent_dir_of(dest_path) is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind, .. } => fail TdError.Io { message: "failed to create preview dir '$parent': $kind" }
+        }
+    }
+    let bytes = std.sys.Fs.read(dl.local_path) catch {
+        std.sys.IoError { kind, .. } => fail TdError.Io { message: "failed to read downloaded file: $kind" }
+    }
+    std.sys.Fs.write(dest_path, bytes) catch {
+        std.sys.IoError { kind, .. } => fail TdError.Io { message: "failed to write preview cache '$dest_path': $kind" }
+    }
+    dest_path.clone()
+}
+
+/// Builds a child environment carrying TGCloud credentials exclusively via env vars
+/// (never via command-line arguments).
+pub fn build_tgcloud_child_env(cfg: AppConfig) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    let inherited = std.sys.Env.vars()
+    for pair in inherited {
+        if pair.0 != "TELEGRAM_API_ID" && pair.0 != "TELEGRAM_API_HASH" && pair.0 != "TGCLOUD_BOT_TOKEN" && pair.0 != "TGCLOUD_CHANNEL_ID" && pair.0 != "TGCLOUD_DATA_DIR" && pair.0 != "TGCLOUD_TEMP_DIR" && pair.0 != "TGCLOUD_STATE_FILE" {
+            entries.push("${pair.0}=${pair.1}")
+        }
+    }
+    let h: view str = cfg.server.api_hash.expose()
+    let tok: view str = cfg.bot_token.expose()
+    entries.push("TELEGRAM_API_ID=${cfg.server.api_id}")
+    entries.push("TELEGRAM_API_HASH=$h")
+    entries.push("TGCLOUD_BOT_TOKEN=$tok")
+    entries.push("TGCLOUD_CHANNEL_ID=${cfg.channel_id}")
+    entries.push("TGCLOUD_DATA_DIR=${cfg.server.data_dir}")
+    entries.push("TGCLOUD_TEMP_DIR=${cfg.server.temp_dir}")
+    entries.push("TGCLOUD_STATE_FILE=${cfg.state_file}")
+    entries
+}
+
+/// Sends `SIGTERM` to a PID if present (best-effort, ignores already-exited processes).
+pub fn terminate_pid_quiet(pid_opt: Option<u32>) needs { std.sys.Process } {
+    if pid_opt is .Some(pid) && pid > 0 {
+        let res = try std.sys.Process.kill(pid.to_u64(), std.sys.Signal.Term.number())
+        if res is .Err(_) {
+            return
+        }
+    }
+}
+
+priv fn detach_child_pid(move child: std.sys.IoChild) -> Result<u32, str> needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => .Ok(pid)
+        .Err(err) => {
+            let std.sys.IoDetachError { child: failed_child, error } = move err
+            let msg = "failed to detach child: ${error.kind}"
+            std.sys.IoChild.abort(move failed_child)
+            .Err(msg)
+        }
+    }
+}
+
+/// Generates a lightweight unique loopback path token for a streaming session.
+@overflow(wrap)
+pub fn make_stream_token(seed_a: u64, seed_b: u64) -> str {
+    let mixed = (seed_a * 6364136223846793005u64) ^ (seed_b + 0x9e3779b97f4a7c15u64)
+    "s-$mixed-$seed_b"
+}
+
+/// Spawns `mpv` (detached) to play a local path or loopback stream URL.
+pub fn launch_mpv_detached(target: str, title: str) -> Result<u32, str> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "--force-window=yes",
+        "--title=TGCloud · $title",
+        target.clone(),
+    ]
+    let cmd = std.sys.Command {
+        program: "mpv"
+        args: move args
+        cwd: ""
+        env: .None
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0
+        raw_win_args: .None
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: false
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to launch mpv: $kind")
+    }
+    detach_child_pid(move child)
+}
+
+/// Spawns `<self_exe> stream-serve` with env-only credentials and waits for its
+/// `READY http://127.0.0.1:<port>/stream/<token>` line.
+pub fn start_stream_server_detached(
+    cfg: AppConfig,
+    remote_file_id: str,
+    file_name: str,
+    file_size: u64,
+    port: u16,
+    timeout_ms: u64 = 25_000,
+) -> Result<(u32, str), str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let self_exe = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to locate tgcloud executable: $kind")
+    }
+    let token = make_stream_token(std.sys.Clock.now(), std.sys.Process.pid().to_u64())
+    let env_entries = build_tgcloud_child_env(cfg)
+    let args: Vec<str> = [
+        "stream-serve",
+        "--file-id", remote_file_id.clone(),
+        "--name", file_name.clone(),
+        "--size", "$file_size",
+        "--token", token,
+        "--port", "$port",
+    ]
+    let cmd = std.sys.Command {
+        program: self_exe
+        args: move args
+        cwd: ""
+        env: .Some(move env_entries)
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+        raw_win_args: .None
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to start stream server: $kind")
+    }
+    let pid = child.pid()
+    let secrets: Vec<str> = [cfg.server.api_hash.expose().to_owned(), cfg.bot_token.expose().to_owned()]
+    let acc: Vec<u8> = []
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000
+
+    while std.sys.Clock.now() < deadline_ns {
+        let chunk = std.bytes.Bytes.with_capacity(1024)
+        let n = child.read_stdout_within(mut chunk, 200_000_000) catch {
+            std.sys.IoError { .. } => 0
+        }
+        if n > 0 {
+            for b in chunk.view_of()[0..n] {
+                acc.push(b)
+            }
+            let text = std.text.from_utf8_lossy(acc.view_of())
+            for line in text.lines() {
+                let clean = line.trim()
+                if std.text.starts_with(clean, "READY http://127.0.0.1:") {
+                    let url = clean[6..].trim()
+                    let detached_pid = match detach_child_pid(move child) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(e)
+                    }
+                    return .Ok((detached_pid, url))
+                }
+            }
+        }
+        if (try child.try_wait()).ok() is .Some(exit_opt) && exit_opt is .Some(_) {
+            let err_chunk = std.bytes.Bytes.with_capacity(2048)
+            let en = child.read_stderr_within(mut err_chunk, 100_000_000) catch {
+                std.sys.IoError { .. } => 0
+            }
+            let err_txt = if en > 0 {
+                redact_secrets(std.text.from_utf8_lossy(err_chunk.view_of()[0..en]).trim(), secrets.view_of())
+            } else {
+                "exited before becoming ready"
+            }
+            std.sys.IoChild.abort(move child)
+            return .Err("stream server failed: $err_txt")
+        }
+    }
+    terminate_pid_quiet(.Some(pid))
+    std.sys.IoChild.abort(move child)
+    .Err("stream server timed out after ${timeout_ms}ms")
+}
+
+/// Runs `<self_exe> fetch-preview` with env-only credentials to download a cloud-only
+/// Telegram Vault file into `dest_path`.
+pub fn run_fetch_preview_helper(
+    cfg: AppConfig,
+    remote_file_id: str,
+    dest_path: str,
+) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    let self_exe = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to locate tgcloud executable: $kind")
+    }
+    let env_entries = build_tgcloud_child_env(cfg)
+    let args: Vec<str> = [
+        "fetch-preview",
+        "--file-id", remote_file_id.clone(),
+        "--out", dest_path.clone(),
+    ]
+    let cmd = std.sys.Command {
+        program: self_exe
+        args: move args
+        cwd: ""
+        env: .Some(move env_entries)
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 60_000_000_000
+        raw_win_args: .None
+    }
+    let secrets: Vec<str> = [cfg.server.api_hash.expose().to_owned(), cfg.bot_token.expose().to_owned()]
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            return .Err(redact_secrets(output.stderr.trim(), secrets.view_of()))
+        }
+        std.sys.IoError { kind, .. } => {
+            return .Err("failed to run fetch-preview helper: $kind")
+        }
+    }
+    .Ok(dest_path.clone())
+}

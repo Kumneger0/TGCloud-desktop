@@ -11,6 +11,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
           tgcloud verify              Start Local Bot API server, verify bot token & channel, stop
           tgcloud backup <file>...    Enqueue files and upload them via the Local Bot API server
           tgcloud jobs                List persisted backup jobs and Telegram message IDs
+          tgcloud stream <job_id>     Stream a backed-up video/audio from Telegram into mpv
           tgcloud --help              Show this help text
 
         Configuration (environment variables, optional .env or config.toml):
@@ -246,11 +247,130 @@ priv fn cmd_backup(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.s
     if report.failed > 0 { 1 } else { 0 }
 }
 
+priv fn parse_flag_value(args: [str], flag: str) -> Option<str> {
+    if args.len < 2 { return .None }
+    for i in 0..(args.len - 1) {
+        if args[i] == flag {
+            return .Some(args[i + 1].clone())
+        }
+    }
+    .None
+}
+
+priv fn cmd_stream_serve(args: [str]) -> u8 needs { TdJson, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let file_id = parse_flag_value(args, "--file-id") ?? ""
+    if file_id.is_empty() {
+        std.sys.Stdio.eprintln("stream-serve requires --file-id <id>")
+        return 2
+    }
+    let file_name = parse_flag_value(args, "--name") ?? "media.bin"
+    let size_str = parse_flag_value(args, "--size") ?? "0"
+    let fallback_size = (try std.num.parse_u64(size_str)).ok() ?? 0
+    let port_str = parse_flag_value(args, "--port") ?? "0"
+    let port = ((try std.num.parse_u64(port_str)).ok() ?? 0).to_u16()
+    let token = parse_flag_value(args, "--token") ?? make_stream_token(std.sys.Clock.now(), std.sys.Process.pid().to_u64())
+
+    let cfg = load_app_config(.Some("config.toml"), .Some(".env")) catch {
+        err => {
+            std.sys.Stdio.eprintln("configuration error: $err")
+            return 1
+        }
+    }
+    serve_telegram_stream(cfg, file_id, file_name, fallback_size, token, port, 0) catch {
+        err => {
+            std.sys.Stdio.eprintln("$err")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn cmd_fetch_preview(args: [str]) -> u8 needs { TdJson, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let file_id = parse_flag_value(args, "--file-id") ?? ""
+    let out_path = parse_flag_value(args, "--out") ?? ""
+    if file_id.is_empty() || out_path.is_empty() {
+        std.sys.Stdio.eprintln("fetch-preview requires --file-id <id> --out <path>")
+        return 2
+    }
+    let cfg = load_app_config(.Some("config.toml"), .Some(".env")) catch {
+        err => {
+            std.sys.Stdio.eprintln("configuration error: $err")
+            return 1
+        }
+    }
+    let saved = fetch_telegram_file_to_path(cfg, file_id, out_path) catch {
+        err => {
+            std.sys.Stdio.eprintln("$err")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("$saved\n") ?? ()
+    0
+}
+
+priv fn cmd_stream(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    if args.len == 0 {
+        std.sys.Stdio.eprintln("stream requires <job_id>")
+        return 2
+    }
+    let job_id = args[0]
+    let cfg = load_app_config(.Some("config.toml"), .Some(".env")) catch {
+        err => {
+            std.sys.Stdio.eprintln("configuration error: $err")
+            return 1
+        }
+    }
+    let store = BackupStore.open(cfg.state_file) catch {
+        err => {
+            std.sys.Stdio.eprintln("failed to open job store: $err")
+            return 1
+        }
+    }
+    let job = store.job_by_id(job_id) catch {
+        err => {
+            std.sys.Stdio.eprintln("job lookup failed: $err")
+            return 1
+        }
+    }
+    let .Some(remote_id) = job.telegram_file_id else {
+        std.sys.Stdio.eprintln("job '$job_id' has no Telegram file_id (upload incomplete)")
+        return 1
+    }
+    let (server_pid, stream_url) = match start_stream_server_detached(cfg, remote_id, job.file_name, job.file_size, 0, 25_000) {
+        .Ok(pair) => pair
+        .Err(err) => {
+            std.sys.Stdio.eprintln("$err")
+            return 1
+        }
+    }
+    defer terminate_pid_quiet(.Some(server_pid))
+    std.sys.Stdio.write_out("streaming ${job.file_name} via $stream_url\n") ?? ()
+    let mpv_cmd = std.sys.Command {
+        program: "mpv"
+        args: ["--force-window=yes", "--title=TGCloud · ${job.file_name}", stream_url]
+        cwd: ""
+        env: .None
+        stdout: .Inherit
+        stderr: .Inherit
+        timeout_ns: 0
+        raw_win_args: .None
+    }
+    let _ = std.sys.Process.run(mpv_cmd) catch {
+        std.sys.Nonzero { .. } => return 0
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("failed to run mpv: $kind")
+            return 1
+        }
+    }
+    0
+}
+
 /// TGCloud entry point: launches the native Linux desktop GUI with no args (or `gui`),
 /// or dispatches CLI subcommands.
 pub fn main() -> u8 {
     provide {
         std.sys.Host
+        TdJson
         std.Log.Null
         http.DnsLookup
         http.ClientFetch(local_http_fetch_config())
@@ -262,6 +382,24 @@ pub fn main() -> u8 {
                 run_desktop_gui()
             }
         }
+        if args[0] == "screenshot-demo" {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("screenshot-demo requires <out.png> [--light] [--grid]")
+                return 2
+            }
+            let out_path = args[1]
+            let dark_mode = true
+            let grid_mode = false
+            if args.len() > 2 {
+                for flag in args.view_of()[2..] {
+                    if flag == "--light" { dark_mode = false }
+                    if flag == "--grid" { grid_mode = true }
+                }
+            }
+            return provide { ui.WindowHost } {
+                capture_demo_screenshot(out_path, dark_mode, grid_mode)
+            }
+        }
         match args[0] {
             "--help" | "-h" | "help" => {
                 print_usage()
@@ -271,6 +409,9 @@ pub fn main() -> u8 {
             "verify" => cmd_verify()
             "jobs" => cmd_jobs()
             "backup" => cmd_backup(args.view_of()[1..])
+            "stream-serve" => cmd_stream_serve(args.view_of()[1..])
+            "fetch-preview" => cmd_fetch_preview(args.view_of()[1..])
+            "stream" => cmd_stream(args.view_of()[1..])
             other => {
                 std.sys.Stdio.eprintln("unknown command '$other'")
                 print_usage()

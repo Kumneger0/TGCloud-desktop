@@ -1,0 +1,188 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump mode ('auto' reads Conventional Commits; stays in 0.x until promote_v1 is checked)"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - explicit
+        default: auto
+      explicit_version:
+        description: "Explicit version (used only when bump=explicit, e.g. v0.2.0-rc.1)"
+        type: string
+        required: false
+        default: ""
+      promote_v1:
+        description: "Promote 0.x to v1.0.0"
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Build & upload artifacts only (do not create tag or GitHub Release)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-tgcloud
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.26"
+  BLOOD_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+  WGPU_VERSION: "v29.0.1.1"
+
+jobs:
+  release-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next SemVer version and release notes
+        id: semver
+        run: |
+          args=(--mode "${{ inputs.bump }}" --write-notes release-notes.md)
+          if [ -n "${{ inputs.explicit_version }}" ]; then
+            args+=(--explicit-version "${{ inputs.explicit_version }}")
+          fi
+          if [ "${{ inputs.promote_v1 }}" = "true" ]; then
+            args+=(--promote-v1)
+          fi
+          python3 tools/next-semver.py --self-test
+          python3 tools/next-semver.py "${args[@]}" >> "$GITHUB_OUTPUT"
+          cat release-notes.md
+
+      - name: Install system build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 cmake gperf patchelf dpkg unzip curl ca-certificates file \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libharfbuzz-dev libfreetype-dev libfontconfig-dev libdbus-1-dev \
+            libssl-dev zlib1g-dev ffmpeg mpv
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install pinned Blood toolchain
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.local/blood"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL "$url" -o /tmp/blood.tar.gz
+          echo "${BLOOD_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/blood" --strip-components=1
+          rm -f /tmp/blood.tar.gz
+
+      - name: Cache wgpu-native
+        id: wgpu-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/wgpu-native
+          key: wgpu-native-${{ runner.os }}-${{ runner.arch }}-${{ env.WGPU_VERSION }}
+
+      - name: Download wgpu-native
+        if: steps.wgpu-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.local/wgpu-native"
+          url="https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip"
+          curl -fsSL "$url" -o /tmp/wgpu.zip
+          unzip -q /tmp/wgpu.zip -d "$HOME/.local/wgpu-native"
+          rm -f /tmp/wgpu.zip
+
+      - name: Install wgpu-native into /usr/local
+        run: |
+          sudo mkdir -p /usr/local/include/webgpu /usr/local/lib
+          sudo cp -r "$HOME/.local/wgpu-native/include/webgpu/." /usr/local/include/webgpu/
+          sudo cp "$HOME/.local/wgpu-native/lib/libwgpu_native.so" /usr/local/lib/
+          sudo ldconfig
+
+      - name: Cache vendor TDLib and Local Bot API artifacts
+        id: tdlib-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/telegram-bot-api
+            vendor/tdlib
+          key: tdlib-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-local-bot-api.sh', 'tools/build-tdjson.sh') }}
+
+      - name: Build pinned Local Bot API server and libtdjson.so
+        if: steps.tdlib-cache.outputs.cache-hit != 'true'
+        run: |
+          CC=clang-19 CXX=clang++-19 tools/build-local-bot-api.sh --jobs 2
+          CC=clang-19 CXX=clang++-19 tools/build-tdjson.sh --jobs 2
+
+      - name: Install libtdjson.so into /usr/local/lib for blood test
+        run: |
+          sudo cp -a vendor/tdlib/linux-x86_64/lib/libtdjson.so* /usr/local/lib/
+          sudo ldconfig
+
+      - name: Download appimagetool
+        run: |
+          curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o /tmp/appimagetool
+          chmod +x /tmp/appimagetool
+
+      - name: Check, test, and build TGCloud
+        run: |
+          export PATH="$HOME/.local/blood:$PATH"
+          export BLOOD_CC="$PWD/tools/blood-cc.sh"
+          blood check
+          blood test
+          blood build tgcloud.main -o ./tgcloud
+
+      - name: Package .tar.gz, .deb, and AppImage
+        env:
+          APPIMAGETOOL: /tmp/appimagetool
+        run: |
+          tools/package-linux.sh --version "${{ steps.semver.outputs.NEXT_VERSION }}" --out-dir dist
+          ls -lh dist/
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Smoke-test standalone packaged artifacts
+        run: |
+          mkdir -p /tmp/tgcloud-smoke
+          tar -xzf "dist/tgcloud-${{ steps.semver.outputs.NEXT_TAG }}-linux-x86_64.tar.gz" -C /tmp/tgcloud-smoke
+          pkg_dir="/tmp/tgcloud-smoke/tgcloud-${{ steps.semver.outputs.NEXT_TAG }}-linux-x86_64"
+          env -i PATH="$PATH" "$pkg_dir/tgcloud" --help | head -n 10
+          env -i PATH="$PATH" "$pkg_dir/tgcloud" status
+          dpkg-deb -I "dist/tgcloud_${{ steps.semver.outputs.NEXT_VERSION }}_amd64.deb"
+          dpkg-deb -c "dist/tgcloud_${{ steps.semver.outputs.NEXT_VERSION }}_amd64.deb" | head -n 20
+          rm -rf /tmp/tgcloud-smoke
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgcloud-${{ steps.semver.outputs.NEXT_TAG }}-linux-x86_64
+          path: dist/*
+
+      - name: Create git tag and publish GitHub Release
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.semver.outputs.NEXT_TAG }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "TGCloud $tag"
+          git push origin "$tag"
+          gh_args=(release create "$tag" dist/* --title "TGCloud $tag" --notes-file release-notes.md)
+          if [ "${{ inputs.prerelease }}" = "true" ]; then
+            gh_args+=(--prerelease)
+          fi
+          gh "${gh_args[@]}"

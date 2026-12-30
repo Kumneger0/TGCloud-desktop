@@ -20,6 +20,13 @@ pub enum GuiMsg {
     EditPath(ui.FieldChange)
     AddManualPath
     ToggleTheme
+    OpenPreview(str)
+    ClosePreview
+    LoadCloudPreview
+    PlayLocalFile
+    RequestStreamTelegram
+    ExecuteStreamTelegram
+    StopActiveStream
     OpenTransfers
     CloseTransfers
     OpenSettings
@@ -62,6 +69,24 @@ pub struct GuiState {
     pub show_banner: bool = true
     pub transfers_open: bool = false
     pub settings_open: bool = false
+    pub preview_open: bool = false
+    pub preview_title: str = ""
+    pub preview_path: str = ""
+    pub preview_category: FileCategory = .Other
+    pub preview_size: u64 = 0
+    pub preview_badge: SyncBadge = .Local
+    pub preview_file_id: Option<str> = .None
+    pub preview_local_exists: bool = false
+    pub preview_note: str = ""
+    pub preview_image_id: ui.ImageId = ui.ImageId.none()
+    pub preview_img_w: f32 = 0.0
+    pub preview_img_h: f32 = 0.0
+    pub pending_preview_rgba: Option<DecodedImage> = .None
+    pub release_preview_image: bool = false
+    pub active_stream_url: Option<str> = .None
+    pub active_stream_title: Option<str> = .None
+    pub stream_server_pid: Option<u32> = .None
+    pub player_pid: Option<u32> = .None
     pub binary_ok: bool = false
     pub binary_status: str = "Checking Local Bot API binary..."
     pub server_status: str = "Idle"
@@ -630,6 +655,191 @@ priv fn run_backup_in_gui(
     show_status(mut s, "Done: completed=${report.completed}, deduplicated=${report.deduplicated}, retry=${report.retry_pending}, failed=${report.failed}.", tone)
 }
 
+priv fn stop_active_stream_procs(mut s: GuiState) needs { std.sys.Process } {
+    terminate_pid_quiet(s.player_pid)
+    terminate_pid_quiet(s.stream_server_pid)
+    s.player_pid = .None
+    s.stream_server_pid = .None
+    s.active_stream_url = .None
+    s.active_stream_title = .None
+}
+
+priv fn find_latest_file_id(s: GuiState, path: str) -> Option<str> {
+    let n = s.jobs.len()
+    if n == 0 { return .None }
+    for offset in 0..n {
+        let j = s.jobs[n - 1 - offset]
+        if j.source_path == path && j.status is .Completed {
+            if j.telegram_file_id is .Some(fid) && !fid.is_empty() {
+                return .Some(fid.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn fit_preview_size(w: u64, h: u64, max_w: f32, max_h: f32) -> (f32, f32) {
+    if w == 0 || h == 0 { return (0.0, 0.0) }
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let scale = std.num.min(max_w / fw, max_h / fh)
+    let clamped = if scale > 1.0 { 1.0 } else { scale }
+    (fw * clamped, fh * clamped)
+}
+
+priv fn set_preview_decoded(mut s: GuiState, move img: DecodedImage) {
+    let (pw, ph) = fit_preview_size(img.width, img.height, 412.0, 320.0)
+    s.preview_img_w = pw
+    s.preview_img_h = ph
+    s.pending_preview_rgba = .Some(move img)
+}
+
+priv fn open_preview_for_path(mut s: GuiState, path: str) needs { std.sys.Fs, std.sys.Process } {
+    s.transfers_open = false
+    if s.settings_open {
+        absorb_pending_secrets(mut s)
+        s.settings_open = false
+    }
+    s.release_preview_image = true
+    s.pending_preview_rgba = .None
+    s.preview_img_w = 0.0
+    s.preview_img_h = 0.0
+    s.preview_open = true
+    s.preview_path = path.clone()
+    s.preview_file_id = find_latest_file_id(s, path)
+
+    let found_entry: Option<BrowserEntry> = for e in s.entries {
+        if e.path == path {
+            break .Some(e.clone())
+        }
+    } else {
+        .None
+    }
+    if found_entry is .Some(entry) {
+        s.preview_title = entry.name
+        s.preview_category = entry.category
+        s.preview_size = entry.size
+        s.preview_badge = entry.sync_badge
+    } else {
+        let name = std.path.file_name(path) catch { NotFound => path.clone() }
+        s.preview_title = name.clone()
+        s.preview_category = classify_file_category(name, false)
+        s.preview_size = 0
+        s.preview_badge = .Local
+    }
+
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    s.preview_local_exists = exists
+
+    if exists {
+        if s.preview_category is .Image {
+            match decode_media_preview(path, 800, 600, false) {
+                .Ok(img) => {
+                    set_preview_decoded(mut s, move img)
+                    s.preview_note = "Local image preview (zero download)."
+                }
+                .Err(err) => {
+                    s.preview_note = "Preview unavailable: $err"
+                }
+            }
+        } else if s.preview_category is .Video {
+            match decode_media_preview(path, 800, 600, true) {
+                .Ok(img) => {
+                    set_preview_decoded(mut s, move img)
+                    s.preview_note = "Video poster frame. Click Play Locally or Stream from Telegram."
+                }
+                .Err(_) => {
+                    s.preview_note = "Ready to play locally or stream via Telegram."
+                }
+            }
+        } else if s.preview_category is .Audio {
+            s.preview_note = "Audio file. Click Play Locally or Stream from Telegram."
+        } else {
+            s.preview_note = "No inline preview for this file type."
+        }
+    } else if s.preview_file_id is .Some(_) {
+        if s.preview_category is .Image {
+            s.preview_note = "Stored in Telegram Vault. Click Load Cloud Image to preview."
+        } else if s.preview_category is .Video || s.preview_category is .Audio {
+            s.preview_note = "Stored in Telegram Vault. Stream directly over 127.0.0.1 HTTP Range without downloading the full file."
+        } else {
+            s.preview_note = "Stored in Telegram Vault (not currently on local disk)."
+        }
+    } else {
+        s.preview_note = "File is no longer available locally."
+    }
+}
+
+priv fn load_cloud_preview_in_gui(mut s: GuiState) needs { std.sys.Process, std.sys.Env } {
+    let .Some(remote_id) = s.preview_file_id else {
+        s.preview_note = "No Telegram file_id recorded for this item."
+        return
+    }
+    let cfg = build_config_from_gui(s) catch {
+        err => {
+            s.preview_note = format_config_error(err)
+            return
+        }
+    }
+    let cache_dir = std.path.join(cfg.server.temp_dir, "preview-cache")
+    let safe_name = "${s.preview_title}"
+    let dest = std.path.join(cache_dir, safe_name)
+    match run_fetch_preview_helper(cfg, remote_id, dest) {
+        .Ok(saved) => {
+            match decode_media_preview(saved, 800, 600, false) {
+                .Ok(img) => {
+                    set_preview_decoded(mut s, move img)
+                    s.preview_note = "Loaded from Telegram Vault (cached in temp_dir)."
+                }
+                .Err(err) => {
+                    s.preview_note = "Downloaded, but decode failed: $err"
+                }
+            }
+        }
+        .Err(err) => {
+            s.preview_note = "Cloud preview failed: $err"
+        }
+    }
+}
+
+priv fn execute_stream_in_gui(mut s: GuiState) needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    s.busy = false
+    let .Some(remote_id) = s.preview_file_id else {
+        show_status(mut s, "No Telegram file_id available for streaming.", .Warn)
+        return
+    }
+    let cfg = build_config_from_gui(s) catch {
+        err => {
+            show_status(mut s, format_config_error(err), .Danger)
+            return
+        }
+    }
+    stop_active_stream_procs(mut s)
+    let (srv_pid, url) = match start_stream_server_detached(cfg, remote_id, s.preview_title, s.preview_size, 0, 25_000) {
+        .Ok(pair) => pair
+        .Err(err) => {
+            s.preview_note = err.clone()
+            show_status(mut s, err, .Danger)
+            return
+        }
+    }
+    match launch_mpv_detached(url, s.preview_title) {
+        .Ok(mpv_pid) => {
+            s.stream_server_pid = .Some(srv_pid)
+            s.player_pid = .Some(mpv_pid)
+            s.active_stream_url = .Some(url)
+            s.active_stream_title = .Some(s.preview_title.clone())
+            s.preview_note = "Streaming via loopback TDLib HTTP Range proxy into mpv."
+            show_status(mut s, "Streaming '${s.preview_title}' from Telegram into mpv (no full download).", .Ok)
+        }
+        .Err(err) => {
+            terminate_pid_quiet(.Some(srv_pid))
+            s.preview_note = err.clone()
+            show_status(mut s, err, .Danger)
+        }
+    }
+}
+
 priv fn match_place_id_for_dir(s: GuiState, dir: str) -> str {
     for p in s.places {
         if !p.is_vault && p.path == dir {
@@ -787,11 +997,53 @@ pub fn handle_gui_msg(
         .ToggleTheme => {
             s.dark_mode = !s.dark_mode
         }
+        .OpenPreview(path) => {
+            open_preview_for_path(mut s, path)
+        }
+        .ClosePreview => {
+            s.preview_open = false
+            s.pending_preview_rgba = .None
+            s.release_preview_image = true
+        }
+        .LoadCloudPreview => {
+            load_cloud_preview_in_gui(mut s)
+        }
+        .PlayLocalFile => {
+            if !s.preview_local_exists {
+                s.preview_note = "File is not available on local disk."
+                return
+            }
+            match launch_mpv_detached(s.preview_path, s.preview_title) {
+                .Ok(pid) => {
+                    s.player_pid = .Some(pid)
+                    s.preview_note = "Playing locally in mpv (zero download)."
+                }
+                .Err(err) => {
+                    s.preview_note = err.clone()
+                    show_status(mut s, err, .Danger)
+                }
+            }
+        }
+        .RequestStreamTelegram => {
+            if s.busy { return }
+            s.busy = true
+            s.preview_note = "Starting pure-Blood libtdjson loopback Range proxy..."
+            show_status(mut s, "Starting Telegram streaming proxy for '${s.preview_title}'...", .Accent)
+            cmds.after(std.time.Duration { ns: 20_000_000 }, .ExecuteStreamTelegram)
+        }
+        .ExecuteStreamTelegram => {
+            execute_stream_in_gui(mut s)
+        }
+        .StopActiveStream => {
+            stop_active_stream_procs(mut s)
+            show_status(mut s, "Stopped active Telegram stream.", .Neutral)
+        }
         .OpenTransfers => {
             if s.settings_open {
                 absorb_pending_secrets(mut s)
                 s.settings_open = false
             }
+            s.preview_open = false
             load_jobs_into_state(mut s)
             s.transfers_open = true
         }
@@ -800,6 +1052,7 @@ pub fn handle_gui_msg(
         }
         .OpenSettings => {
             s.transfers_open = false
+            s.preview_open = false
             s.settings_open = true
         }
         .CloseSettings => {
@@ -961,6 +1214,10 @@ priv fn draw_header(s: GuiState, mut v: ui.View<GuiMsg>) {
             ui.kit.badge(mut v, "bin_badge", "Bot API Ready", .Accent, if s.dark_mode { .Dark } else { .Light })
         }
         v.space()
+        if s.active_stream_title is .Some(sname) {
+            ui.kit.badge(mut v, "stream_b", "Streaming: $sname", .Ok, if s.dark_mode { .Dark } else { .Light })
+            ui.kit.button(mut v, "stop_stream", "Stop", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .StopActiveStream)
+        }
         ui.kit.button(mut v, "verify_btn", if s.busy { "Working..." } else { "Verify" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestVerify)
         ui.kit.button(mut v, "transfers_btn", transfers_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .OpenTransfers)
         ui.kit.button(mut v, "settings_btn", "Settings", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .OpenSettings)
@@ -1197,6 +1454,8 @@ priv fn draw_list_row(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, entry: Brow
     let mod_text = format_relative_time(entry.modified_ns, s.now_wall_ns)
     let row_click_msg: GuiMsg = if entry.is_dir {
         .NavigateDir(entry.path.clone())
+    } else if s.in_vault_view {
+        .OpenPreview(entry.path.clone())
     } else {
         .ToggleSelect(entry.path.clone())
     }
@@ -1219,7 +1478,10 @@ priv fn draw_list_row(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, entry: Brow
             }
             v.text("sz", size_text, meta_st)
             v.text("md", mod_text, meta_st)
-            v.row("st_cell", ui.Box { w: .Fill, align: .Center, justify: .End }) { mut v =>
+            v.row("st_cell", ui.Box { w: .Fill, align: .Center, justify: .End, gap: 6.0 }) { mut v =>
+                if !entry.is_dir {
+                    ui.kit.button(mut v, "vw", "View", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .OpenPreview(entry.path.clone()))
+                }
                 ui.kit.badge(mut v, "sb", badge_lbl, badge_tone, if s.dark_mode { .Dark } else { .Light })
             }
         }
@@ -1247,6 +1509,8 @@ priv fn draw_grid_card(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, entry: Bro
     }
     let body_msg: GuiMsg = if entry.is_dir {
         .NavigateDir(entry.path.clone())
+    } else if s.in_vault_view {
+        .OpenPreview(entry.path.clone())
     } else {
         .ToggleSelect(entry.path.clone())
     }
@@ -1509,6 +1773,58 @@ priv fn draw_settings_drawer(s: GuiState, mut v: ui.View<GuiMsg>) {
     }
 }
 
+priv fn draw_preview_drawer(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = app_theme(s.dark_mode)
+    let muted = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let frame_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.subtle.with_alpha(0.28))
+        radius: 10.0
+        pad: ui.Insets.all(10.0)
+    })
+    let (badge_lbl, badge_tone) = sync_badge_display(s.preview_badge)
+    let is_media = s.preview_category is .Video || s.preview_category is .Audio
+    let spec = ui.kit.DrawerSpec { edge: .Right, size: 460.0, dismiss_on_scrim: true, dismiss_on_escape: true }
+
+    ui.kit.drawer(mut v, "preview_drawer", s.preview_open, "Preview", if s.dark_mode { .Dark } else { .Light }, spec, .ClosePreview) { mut v =>
+        v.row("meta_top", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            draw_category_chip(mut v, "ic", s.preview_category, 34.0, 9.5, s.dark_mode)
+            v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text("nm", s.preview_title, title_st)
+                v.text("sz", "${format_bytes(s.preview_size)}", muted)
+            }
+            ui.kit.badge(mut v, "sb", badge_lbl, badge_tone, if s.dark_mode { .Dark } else { .Light })
+        }
+        v.col("canvas_box", ui.Box { w: .Fill, h: .Fixed { pt: 340.0 }, align: .Center, justify: .Center, style: frame_st }) { mut v =>
+            if !s.preview_image_id.is_none() && s.preview_img_w > 0.0 && s.preview_img_h > 0.0 {
+                v.image("preview_img", ui.Size { w: s.preview_img_w, h: s.preview_img_h }, s.preview_image_id)
+            } else {
+                draw_category_chip(mut v, "placeholder", s.preview_category, 72.0, 14.0, s.dark_mode)
+            }
+        }
+        v.text("note", s.preview_note, muted)
+        v.row("actions", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            if is_media && s.preview_local_exists {
+                ui.kit.button(mut v, "play_loc", "Play Locally (mpv)", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .PlayLocalFile)
+            }
+            if is_media && s.preview_file_id is .Some(_) {
+                let kind: ui.kit.ButtonKind = if s.preview_local_exists { .Secondary } else { .Primary }
+                ui.kit.button(mut v, "stream_tg", if s.busy { "Starting..." } else { "Stream from Telegram" }, ui.kit.ButtonStyle { kind, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestStreamTelegram)
+            }
+            if (s.preview_category is .Image) && !s.preview_local_exists && s.preview_file_id is .Some(_) {
+                ui.kit.button(mut v, "load_img", "Load Cloud Image", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .LoadCloudPreview)
+            }
+            v.space()
+            if s.active_stream_url is .Some(_) {
+                ui.kit.button(mut v, "stop", "Stop", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .StopActiveStream)
+            }
+            ui.kit.button(mut v, "close", "Close", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ClosePreview)
+        }
+    }
+}
+
 /// Renders the TGCloud A1 · Cloud Drive native desktop interface.
 pub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
     let t = app_theme(s.dark_mode)
@@ -1531,25 +1847,249 @@ pub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
                     v.row("footer", ui.Box { w: .Fill, align: .Center }) { mut v =>
                         v.text("cnt", "${s.entries.len()} items", foot_st)
                         v.space()
-                        v.text("spec", "Bot API 10.5 · Loopback 127.0.0.1 · Local file:// upload", foot_st)
+                        v.text("spec", "Bot API 10.5 · TDLib Range Stream · Loopback 127.0.0.1", foot_st)
                     }
                 }
             }
         }
         draw_transfers_drawer(s, mut v)
         draw_settings_drawer(s, mut v)
+        draw_preview_drawer(s, mut v)
+    }
+}
+
+priv fn flush_preview_image_ops(mut r: ui.app.Runner<ui.app.Main, GuiMsg>, mut s: GuiState) needs { ui.WindowHost } {
+    if !s.release_preview_image && s.pending_preview_rgba is .None {
+        return
+    }
+    let do_release = s.release_preview_image
+    s.release_preview_image = false
+    let pending = move s.pending_preview_rgba
+    s.pending_preview_rgba = .None
+    let _ = r.with_window(ui.app.MAIN) { mut win =>
+        if do_release && !s.preview_image_id.is_none() {
+            win.release_image(s.preview_image_id)
+            s.preview_image_id = ui.ImageId.none()
+        }
+        if move pending is .Some(img) {
+            s.preview_image_id = win.replace_image(s.preview_image_id, img.rgba.view_of(), img.width, img.height)
+        }
     }
 }
 
 /// Launches the native TGCloud A1 Cloud Drive Linux desktop window.
 pub fn run_desktop_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } {
-    let initial = init_gui_state()
-    ui.app.run(
-        "TGCloud",
-        1160.0,
-        740.0,
-        move initial,
-        draw_gui,
-        { mut s, move msg, mut cmds => handle_gui_msg(mut s, move msg, mut cmds) },
-    )
+    let r = ui.app.Runner.open<ui.app.Main, GuiMsg>()
+    defer r.close()
+    let s = init_gui_state()
+    defer stop_active_stream_procs(mut s)
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "TGCloud", 1160.0, 740.0)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_gui(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    handle_gui_msg(mut s, move msg, mut sink)
+                    flush_preview_image_ops(mut r, mut s)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+/// Builds a 100% synthetic demo `GuiState` for documentation screenshots
+/// containing zero real files, paths, usernames, or credentials.
+pub fn init_demo_gui_state(dark_mode: bool, grid_mode: bool) -> GuiState {
+    let now_ns: i64 = 1_767_000_000_000_000_000
+    let jobs: Vec<BackupJob> = [
+        BackupJob {
+            id: "job-101"
+            chat_id: "-1000000000000"
+            source_path: "/home/demo/Documents/Quarterly-Report-2026.pdf"
+            file_name: "Quarterly-Report-2026.pdf"
+            file_size: 4_823_449
+            modified_ns: now_ns - 1_200_000_000_000
+            inode: 1
+            inode_hi: 0
+            dev: 1
+            sha256_hex: "demo-sha-1"
+            status: .Completed
+            attempt_count: 1
+            next_retry_at_ns: 0
+            last_error: .None
+            telegram_message_id: .Some(1042)
+            telegram_file_id: .Some("DEMO_FILE_1")
+            telegram_file_unique_id: .Some("DEMO_UNIQ_1")
+            updated_at_ns: now_ns - 1_200_000_000_000
+        },
+        BackupJob {
+            id: "job-102"
+            chat_id: "-1000000000000"
+            source_path: "/home/demo/Documents/Product-Demo-4K.mp4"
+            file_name: "Product-Demo-4K.mp4"
+            file_size: 268_435_456
+            modified_ns: now_ns - 7_200_000_000_000
+            inode: 2
+            inode_hi: 0
+            dev: 1
+            sha256_hex: "demo-sha-2"
+            status: .Completed
+            attempt_count: 1
+            next_retry_at_ns: 0
+            last_error: .None
+            telegram_message_id: .Some(1039)
+            telegram_file_id: .Some("DEMO_FILE_2")
+            telegram_file_unique_id: .Some("DEMO_UNIQ_2")
+            updated_at_ns: now_ns - 7_200_000_000_000
+        },
+        BackupJob {
+            id: "job-103"
+            chat_id: "-1000000000000"
+            source_path: "/home/demo/Documents/Podcast-Episode-12.flac"
+            file_name: "Podcast-Episode-12.flac"
+            file_size: 85_354_291
+            modified_ns: now_ns - 86_400_000_000_000
+            inode: 3
+            inode_hi: 0
+            dev: 1
+            sha256_hex: "demo-sha-3"
+            status: .Completed
+            attempt_count: 1
+            next_retry_at_ns: 0
+            last_error: .None
+            telegram_message_id: .Some(1031)
+            telegram_file_id: .Some("DEMO_FILE_3")
+            telegram_file_unique_id: .Some("DEMO_UNIQ_3")
+            updated_at_ns: now_ns - 86_400_000_000_000
+        },
+    ]
+    let entries: Vec<BrowserEntry> = [
+        BrowserEntry { path: "/home/demo/Documents/Design-Assets", name: "Design-Assets", is_dir: true, category: .Dir, size: 0, modified_ns: now_ns - 3_600_000_000_000, hidden: false, sync_badge: .FolderSynced { count: 14 } },
+        BrowserEntry { path: "/home/demo/Documents/Camera-Roll-2026", name: "Camera-Roll-2026", is_dir: true, category: .Dir, size: 0, modified_ns: now_ns - 172_800_000_000_000, hidden: false, sync_badge: .FolderSynced { count: 8 } },
+        BrowserEntry { path: "/home/demo/Documents/Quarterly-Report-2026.pdf", name: "Quarterly-Report-2026.pdf", is_dir: false, category: .Pdf, size: 4_823_449, modified_ns: now_ns - 1_200_000_000_000, hidden: false, sync_badge: .Synced { msg_id: 1042 } },
+        BrowserEntry { path: "/home/demo/Documents/Product-Demo-4K.mp4", name: "Product-Demo-4K.mp4", is_dir: false, category: .Video, size: 268_435_456, modified_ns: now_ns - 7_200_000_000_000, hidden: false, sync_badge: .Synced { msg_id: 1039 } },
+        BrowserEntry { path: "/home/demo/Documents/Architecture-Notes.md", name: "Architecture-Notes.md", is_dir: false, category: .Document, size: 49_152, modified_ns: now_ns - 300_000_000_000, hidden: false, sync_badge: .Changed },
+        BrowserEntry { path: "/home/demo/Documents/Podcast-Episode-12.flac", name: "Podcast-Episode-12.flac", is_dir: false, category: .Audio, size: 85_354_291, modified_ns: now_ns - 86_400_000_000_000, hidden: false, sync_badge: .Synced { msg_id: 1031 } },
+        BrowserEntry { path: "/home/demo/Documents/Release-v0.1.0.tar.gz", name: "Release-v0.1.0.tar.gz", is_dir: false, category: .Archive, size: 35_651_584, modified_ns: now_ns - 900_000_000_000, hidden: false, sync_badge: .Queued },
+        BrowserEntry { path: "/home/demo/Documents/Mountain-Sunset.png", name: "Mountain-Sunset.png", is_dir: false, category: .Image, size: 6_291_456, modified_ns: now_ns - 432_000_000_000_000, hidden: false, sync_badge: .Synced { msg_id: 1028 } },
+        BrowserEntry { path: "/home/demo/Documents/stream.blood", name: "stream.blood", is_dir: false, category: .Code, size: 22_528, modified_ns: now_ns - 600_000_000_000, hidden: false, sync_badge: .Local },
+    ]
+    let places: Vec<QuickPlace> = [
+        QuickPlace { id: "home", label: "Home", path: "/home/demo", is_vault: false },
+        QuickPlace { id: "desktop", label: "Desktop", path: "/home/demo/Desktop", is_vault: false },
+        QuickPlace { id: "documents", label: "Documents", path: "/home/demo/Documents", is_vault: false },
+        QuickPlace { id: "downloads", label: "Downloads", path: "/home/demo/Downloads", is_vault: false },
+        QuickPlace { id: "pictures", label: "Pictures", path: "/home/demo/Pictures", is_vault: false },
+        QuickPlace { id: "videos", label: "Videos", path: "/home/demo/Videos", is_vault: false },
+        QuickPlace { id: "vault", label: "Telegram Vault", path: "", is_vault: true },
+    ]
+    let selected: Vec<str> = if grid_mode {
+        []
+    } else {
+        ["/home/demo/Documents/Architecture-Notes.md", "/home/demo/Documents/Release-v0.1.0.tar.gz"]
+    }
+    GuiState {
+        dark_mode
+        places
+        active_place_id: "documents"
+        home_dir: "/home/demo"
+        current_dir: "/home/demo/Documents"
+        entries
+        selected_paths: selected
+        view_mode: if grid_mode { .Grid } else { .List }
+        now_wall_ns: now_ns
+        show_banner: true
+        binary_ok: true
+        binary_status: "Bot API 10.5"
+        server_status: "Verified (idle)"
+        status_banner: "Verified @tgcloud_demo_bot · Loopback 127.0.0.1 · Local Bot API 10.5"
+        status_tone: .Ok
+        verified_bot: .Some("@tgcloud_demo_bot")
+        api_hash_secret: std.Redacted.new("")
+        bot_token_secret: std.Redacted.new("")
+        jobs
+        summary: JobSummary { queued: 1, completed: 18, failed: 0 }
+    }
+}
+
+/// Renders a few offscreen GPU frames of the synthetic demo state and writes a PNG screenshot.
+pub fn capture_demo_screenshot(out_path: str, dark_mode: bool, grid_mode: bool) -> u8 needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, GuiMsg>(.Retina2x)
+    defer r.close()
+    let s = init_demo_gui_state(dark_mode, grid_mode)
+    let saved = false
+    let frames: u64 = 0
+    while frames < 3 {
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "TGCloud", 1160.0, 740.0)
+        r.reconcile_windows()
+        if !r.is_open(ui.app.MAIN) {
+            return 2u8
+        }
+        r.invalidate_all()
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => break
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_gui(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg: _ } => {
+                    let sink = r.begin_on_any(slot)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        frames += 1
+    }
+    let _ = r.with_window(ui.app.MAIN) { mut win =>
+        saved = win.screenshot(out_path)
+    }
+    if saved { 0u8 } else { 1u8 }
 }

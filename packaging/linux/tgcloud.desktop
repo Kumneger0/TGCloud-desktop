@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=TGCloud
+GenericName=Telegram Cloud Backup
+Comment=Linux desktop backup client using Telegram's self-hosted Local Bot API server
+Exec=tgcloud
+Icon=tgcloud
+Terminal=false
+Categories=Utility;Archiving;Network;
+StartupNotify=true

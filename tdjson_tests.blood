@@ -1,0 +1,50 @@
+namespace tgcloud
+
+test "TDLib JSON builders escape values and match expected schema" {
+    let params = build_td_params_json(12345, "hash\"123", "/tmp/db", "/tmp/files")
+    assert params.contains("\"@type\":\"setTdlibParameters\"")
+    assert params.contains("\"api_id\":12345")
+    assert params.contains("\"database_directory\":\"/tmp/db\"")
+    assert params.contains("\"files_directory\":\"/tmp/files\"")
+    assert params.contains("\"use_file_database\":true")
+
+    let grf = build_get_remote_file_json("BQACAgIAAxkBAAI", "req-1")
+    assert grf.contains("\"@type\":\"getRemoteFile\"")
+    assert grf.contains("\"remote_file_id\":\"BQACAgIAAxkBAAI\"")
+    assert grf.contains("\"@extra\":\"req-1\"")
+
+    let dl = build_download_file_json(7, 524_288, 524_288, "req-2")
+    assert dl.contains("\"@type\":\"downloadFile\"")
+    assert dl.contains("\"file_id\":7")
+    assert dl.contains("\"offset\":524288")
+    assert dl.contains("\"limit\":524288")
+    assert dl.contains("\"synchronous\":true")
+}
+
+test "parse_td_file_info and parse_td_error handle valid and sensitive responses" {
+    let file_json = "{\"@type\":\"file\",\"id\":9,\"size\":1048576,\"expected_size\":1048576,\"local\":{\"@type\":\"localFile\",\"path\":\"/tmp/td/video.mp4\",\"download_offset\":524288,\"downloaded_prefix_size\":524288,\"is_downloading_completed\":false}}"
+    let info = parse_td_file_info(file_json, [])?
+    assert info.id == 9
+    assert info.size == 1_048_576
+    assert info.local_path == "/tmp/td/video.mp4"
+    assert info.download_offset == 524_288
+    assert info.downloaded_prefix_size == 524_288
+    assert !info.is_downloading_completed
+
+    let err_json = "{\"@type\":\"error\",\"code\":401,\"message\":\"bad token 999:FAKE-SECRET\"}"
+    let (code, msg) = parse_td_error(err_json, ["999:FAKE-SECRET"])
+    assert code == 401
+    assert !msg.contains("999:FAKE-SECRET")
+    assert msg.contains("<REDACTED>")
+}
+
+test "TDLib envelope parsers read type, extra, client_id, and auth state" {
+    let auth_msg = "{\"@client_id\":42,\"@type\":\"updateAuthorizationState\",\"authorization_state\":{\"@type\":\"authorizationStateWaitTdlibParameters\"}}"
+    assert parse_td_client_id(auth_msg) == .Some(42)
+    assert parse_td_type(auth_msg) == .Some("updateAuthorizationState")
+    assert parse_td_auth_state_type(auth_msg) == .Some("authorizationStateWaitTdlibParameters")
+
+    let resp = "{\"@client_id\":42,\"@type\":\"file\",\"@extra\":\"req-7\",\"id\":1}"
+    assert parse_td_extra(resp) == .Some("req-7")
+    assert parse_td_type(resp) == .Some("file")
+}

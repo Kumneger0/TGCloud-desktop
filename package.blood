@@ -15,4 +15,20 @@ Package {
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
+    ffi: Ffi {
+        symbols: [
+            "td_create_client_id",
+            "td_send",
+            "td_receive",
+            "td_execute",
+        ]
+        linux: Link {
+            libs: ["tdjson"]
+            lib_dirs: ["vendor/tdlib/linux-x86_64/lib"]
+            ld_flags: [
+                "-L/usr/local/lib",
+                "-Wl,-rpath,/usr/local/lib",
+            ]
+        }
+    }
 }

@@ -1,0 +1,44 @@
+namespace tgcloud
+
+test "parse_ppm_to_rgba decodes valid P6 PPM with comments into RGBA8" {
+    let ppm: Vec<u8> = [
+        80u8, 54u8, 10u8,                                // "P6\n"
+        35u8, 32u8, 99u8, 109u8, 116u8, 10u8,            // "# cmt\n"
+        50u8, 32u8, 50u8, 10u8,                          // "2 2\n"
+        50u8, 53u8, 53u8, 10u8,                          // "255\n"
+        255u8, 0u8, 0u8,                                 // red
+        0u8, 255u8, 0u8,                                 // green
+        0u8, 0u8, 255u8,                                 // blue
+        10u8, 20u8, 30u8,                                // custom
+    ]
+    let img = match parse_ppm_to_rgba(ppm.view_of()) {
+        .Ok(d) => d
+        .Err(_) => {
+            assert false
+            DecodedImage { width: 0, height: 0, rgba: [] }
+        }
+    }
+    assert img.width == 2
+    assert img.height == 2
+    assert img.rgba.len() == 16
+    assert img.rgba[0] == 255u8
+    assert img.rgba[1] == 0u8
+    assert img.rgba[3] == 255u8
+    assert img.rgba[5] == 255u8
+    assert img.rgba[10] == 255u8
+    assert img.rgba[12] == 10u8
+    assert img.rgba[13] == 20u8
+    assert img.rgba[14] == 30u8
+    assert img.rgba[15] == 255u8
+}
+
+test "parse_ppm_to_rgba rejects bad magic, maxval, and truncated payload" {
+    let bad_magic: [u8] = [80u8, 51u8, 10u8, 49u8, 32u8, 49u8, 10u8, 50u8, 53u8, 53u8, 10u8, 0u8, 0u8, 0u8]
+    assert parse_ppm_to_rgba(bad_magic) is .Err(_)
+
+    let bad_max: [u8] = [80u8, 54u8, 10u8, 49u8, 32u8, 49u8, 10u8, 49u8, 53u8, 10u8, 0u8, 0u8, 0u8]
+    assert parse_ppm_to_rgba(bad_max) is .Err(_)
+
+    let trunc: [u8] = [80u8, 54u8, 10u8, 50u8, 32u8, 50u8, 10u8, 50u8, 53u8, 53u8, 10u8, 1u8, 2u8]
+    assert parse_ppm_to_rgba(trunc) is .Err(_)
+}

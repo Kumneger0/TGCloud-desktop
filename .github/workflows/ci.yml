@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  BLOOD_VERSION: "0.0.26"
+  BLOOD_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+  WGPU_VERSION: "v29.0.1.1"
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system build and graphics dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 cmake gperf patchelf unzip curl ca-certificates \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libharfbuzz-dev libfreetype-dev libfontconfig-dev libdbus-1-dev \
+            libssl-dev zlib1g-dev ffmpeg mpv
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install pinned Blood toolchain
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.local/blood"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL "$url" -o /tmp/blood.tar.gz
+          echo "${BLOOD_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/blood" --strip-components=1
+          rm -f /tmp/blood.tar.gz
+
+      - name: Cache wgpu-native
+        id: wgpu-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/wgpu-native
+          key: wgpu-native-${{ runner.os }}-${{ runner.arch }}-${{ env.WGPU_VERSION }}
+
+      - name: Download wgpu-native
+        if: steps.wgpu-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.local/wgpu-native"
+          url="https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip"
+          curl -fsSL "$url" -o /tmp/wgpu.zip
+          unzip -q /tmp/wgpu.zip -d "$HOME/.local/wgpu-native"
+          rm -f /tmp/wgpu.zip
+
+      - name: Install wgpu-native into /usr/local
+        run: |
+          sudo mkdir -p /usr/local/include/webgpu /usr/local/lib
+          sudo cp -r "$HOME/.local/wgpu-native/include/webgpu/." /usr/local/include/webgpu/
+          sudo cp "$HOME/.local/wgpu-native/lib/libwgpu_native.so" /usr/local/lib/
+          sudo ldconfig
+
+      - name: Cache vendor TDLib and Local Bot API artifacts
+        id: tdlib-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/telegram-bot-api
+            vendor/tdlib
+          key: tdlib-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-local-bot-api.sh', 'tools/build-tdjson.sh') }}
+
+      - name: Build pinned Local Bot API server and libtdjson.so
+        if: steps.tdlib-cache.outputs.cache-hit != 'true'
+        run: |
+          CC=clang-19 CXX=clang++-19 tools/build-local-bot-api.sh --jobs 2
+          CC=clang-19 CXX=clang++-19 tools/build-tdjson.sh --jobs 2
+
+      - name: Install libtdjson.so into /usr/local/lib for blood test
+        run: |
+          sudo cp -a vendor/tdlib/linux-x86_64/lib/libtdjson.so* /usr/local/lib/
+          sudo ldconfig
+
+      - name: Run SemVer calculator self-test
+        run: python3 tools/next-semver.py --self-test
+
+      - name: Check, lint, test, and build TGCloud
+        run: |
+          export PATH="$HOME/.local/blood:$PATH"
+          export BLOOD_CC="$PWD/tools/blood-cc.sh"
+          blood check
+          blood lint browser.blood gui.blood tdjson.blood stream.blood preview.blood main.blood
+          blood test
+          blood build tgcloud.main -o ./tgcloud
