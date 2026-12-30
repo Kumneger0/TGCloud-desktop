@@ -214,11 +214,17 @@ pub fn validate_watch_target_path(
     if is_system_watch_root(norm) {
         return .Err("refusing to watch system root '$norm'")
     }
-    if !data_dir.trim().is_empty() && is_path_inside(norm, data_dir) {
-        return .Err("cannot watch TGCloud's own data directory '$norm'")
+    if !data_dir.trim().is_empty() {
+        let data_cmp = (try std.sys.Fs.resolve(data_dir.trim())).ok() ?? data_dir.trim()
+        if is_path_inside(norm, data_cmp) || is_path_inside(norm, data_dir.trim()) {
+            return .Err("cannot watch TGCloud's own data directory '$norm'")
+        }
     }
-    if !temp_dir.trim().is_empty() && is_path_inside(norm, temp_dir) {
-        return .Err("cannot watch TGCloud's own cache directory '$norm'")
+    if !temp_dir.trim().is_empty() {
+        let temp_cmp = (try std.sys.Fs.resolve(temp_dir.trim())).ok() ?? temp_dir.trim()
+        if is_path_inside(norm, temp_cmp) || is_path_inside(norm, temp_dir.trim()) {
+            return .Err("cannot watch TGCloud's own cache directory '$norm'")
+        }
     }
     let st = std.sys.Fs.stat(norm) catch {
         std.sys.IoError { kind, path: err_path } => {
