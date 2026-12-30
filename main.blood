@@ -2,7 +2,7 @@ namespace tgcloud
 
 priv fn print_usage() needs { std.sys.Stdio } {
     let text = """
-        TGCloud - Linux desktop backup client using Telegram's Local Bot API server
+        TGCloud - Cross-platform desktop backup client (Linux, macOS, Windows) using Telegram's Local Bot API server
 
         Usage:
           tgcloud                     Launch the native GPU desktop GUI (or Web UI if TGCLOUD_UI=web)

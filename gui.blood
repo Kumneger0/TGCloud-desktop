@@ -2926,7 +2926,7 @@ priv fn flush_preview_image_ops(mut r: ui.app.Runner<ui.app.Main, GuiMsg>, mut s
     }
 }
 
-/// Launches the native TGCloud A1 Cloud Drive Linux desktop window.
+/// Launches the native TGCloud desktop window.
 pub fn run_desktop_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } {
     let r = ui.app.Runner.open<ui.app.Main, GuiMsg>()
     defer r.close()

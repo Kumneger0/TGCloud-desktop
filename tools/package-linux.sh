@@ -148,7 +148,7 @@ Architecture: $deb_arch
 Maintainer: TGCloud Maintainers <noreply@github.com>
 Depends: libc6, libstdc++6, libssl3 | libssl3t64, zlib1g, libwayland-client0, libxkbcommon0, libxcb1, libharfbuzz0b, libfreetype6, libfontconfig1, libdbus-1-3
 Recommends: mpv, ffmpeg, zenity
-Description: Linux desktop backup client for private Telegram channels
+Description: Desktop backup client for private Telegram channels
  TGCloud backs up user-selected files to a private Telegram channel through a
  managed local instance of Telegram's official Bot API server, with loopback
  HTTP Range streaming backed by TDLib.
