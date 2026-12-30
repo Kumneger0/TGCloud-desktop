@@ -72,8 +72,28 @@ $cmakeArgs = @(
 & cmake @cmakeArgs
 if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
 
-& cmake --build $build --config Release --target telegram-bot-api tdjson -j $Jobs
-if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
+& cmake --build $build --config Release --target telegram-bot-api -j $Jobs
+if ($LASTEXITCODE -ne 0) { throw "cmake build (telegram-bot-api) failed" }
+
+# `td` is added with EXCLUDE_FROM_ALL, so the Visual Studio generator leaves tdjson out of the
+# solution and `cmake --build --target tdjson` looks for tdjson.vcxproj in the wrong directory.
+# Build the generated project directly with MSBuild instead.
+$msbuild = (Get-Command msbuild.exe -ErrorAction SilentlyContinue).Source
+if (-not $msbuild) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $msbuild = (& $vswhere -latest -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1)
+    }
+}
+if (-not $msbuild) {
+    throw "msbuild.exe not found (install Visual Studio Build Tools)."
+}
+$tdjsonProj = Join-Path $build "td\tdjson.vcxproj"
+if (-not (Test-Path $tdjsonProj)) {
+    throw "tdjson.vcxproj not found at $tdjsonProj"
+}
+& $msbuild $tdjsonProj "/p:Configuration=Release" "/p:Platform=x64" "/m:$Jobs" "/nologo" "/v:minimal"
+if ($LASTEXITCODE -ne 0) { throw "msbuild (tdjson) failed" }
 
 $tbaExe = Join-Path $build "Release\telegram-bot-api.exe"
 if (-not (Test-Path $tbaExe)) {
