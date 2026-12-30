@@ -9,6 +9,9 @@ pub enum GuiMsg {
     EditSearch(ui.FieldChange)
     ClearSearch
     SetViewMode(u64)
+    SetVaultCategory(VaultCategory)
+    LoadMoreEntries
+    ShowAllEntries
     CycleSort
     ToggleSortDir
     ToggleHidden
@@ -23,14 +26,36 @@ pub enum GuiMsg {
     OpenPreview(str)
     ClosePreview
     LoadCloudPreview
-    PlayLocalFile
+    RequestRestoreOriginal
+    ExecuteRestoreOriginal
+    RequestRestoreToFolder
+    ExecuteRestoreToFolder(str)
     RequestStreamTelegram
     ExecuteStreamTelegram
     StopActiveStream
     OpenTransfers
     CloseTransfers
+    OpenAutoBackup
+    CloseAutoBackup
+    ToggleAutoBackupEnabled
+    WatchAddFolder
+    WatchAddFile
+    WatchCurrentFolder
+    WatchRemoveTarget(str)
+    WatchToggleTarget(str)
+    InstallWatchService
+    StartWatchService
+    StopWatchService
+    UninstallWatchService
+    PollDaemonStatus
     OpenSettings
     CloseSettings
+    ToggleAdvancedSettings
+    ClearCacheNow
+    OpenDataFolder
+    BrowseDataDir
+    BrowseTempDir
+    ResetStorageDefaults
     DismissBanner
     RequestVerify
     ExecuteVerify
@@ -55,6 +80,9 @@ pub struct GuiState {
     pub places: Vec<QuickPlace> = []
     pub active_place_id: str = "home"
     pub in_vault_view: bool = false
+    pub vault_category: VaultCategory = .All
+    pub vault_stats: VaultStats = VaultStats {}
+    pub visible_limit: u64 = 60
     pub home_dir: str = ""
     pub current_dir: str = ""
     pub entries: Vec<BrowserEntry> = []
@@ -68,7 +96,15 @@ pub struct GuiState {
     pub now_wall_ns: i64 = 0
     pub show_banner: bool = true
     pub transfers_open: bool = false
+    pub autobackup_open: bool = false
     pub settings_open: bool = false
+    pub advanced_settings_open: bool = false
+    pub cache_size_bytes: u64 = 0
+    pub watch_cfg_path: str = ""
+    pub watch_cfg: AutoBackupConfig = default_auto_backup_config()
+    pub watch_status: WatchDaemonStatus = WatchDaemonStatus {}
+    pub watch_service_state: ServiceState = .NotInstalled
+    pub last_state_mtime_ns: i64 = 0
     pub preview_open: bool = false
     pub preview_title: str = ""
     pub preview_path: str = ""
@@ -76,6 +112,7 @@ pub struct GuiState {
     pub preview_size: u64 = 0
     pub preview_badge: SyncBadge = .Local
     pub preview_file_id: Option<str> = .None
+    pub preview_sha256: str = ""
     pub preview_local_exists: bool = false
     pub preview_note: str = ""
     pub preview_image_id: ui.ImageId = ui.ImageId.none()
@@ -164,11 +201,21 @@ priv fn show_status(mut s: GuiState, msg: str, tone: ui.kit.BadgeTone) {
     s.show_banner = true
 }
 
+priv const PAGE_SIZE: u64 = 60
+
 priv fn refresh_browser_entries(mut s: GuiState) needs { std.sys.Fs, std.sys.Clock } {
     s.now_wall_ns = std.sys.Clock.wall().ns
     if s.in_vault_view {
         s.browser_error = .None
-        s.entries = list_vault_entries(s.search_field.value, s.sort_by, s.sort_asc, s.jobs.view_of())
+        let (list, stats) = list_vault_entries_filtered(
+            s.search_field.value,
+            s.vault_category,
+            s.sort_by,
+            s.sort_asc,
+            s.jobs.view_of(),
+        )
+        s.entries = move list
+        s.vault_stats = stats
         return
     }
     if s.current_dir.is_empty() {
@@ -330,6 +377,15 @@ pub fn init_gui_state() -> GuiState needs { std.sys.Fs, std.sys.Process, std.sys
 
     load_jobs_into_state(mut s)
     refresh_browser_entries(mut s)
+    s.watch_cfg_path = default_watch_config_path()
+    s.watch_cfg = load_auto_backup_config(s.watch_cfg_path)
+    s.watch_status = read_watch_daemon_status(s.data_dir_field.value.trim())
+    s.watch_service_state = query_systemd_service_state()
+    if !s.state_file.is_empty() {
+        if (try std.sys.Fs.stat(s.state_file)).ok() is .Some(st) {
+            s.last_state_mtime_ns = st.modified.ns
+        }
+    }
     s
 }
 
@@ -427,6 +483,133 @@ priv fn build_config_from_gui(s: GuiState) -> AppConfig fails { ConfigError } {
     }
     cfg.validate()?
     cfg
+}
+
+priv fn pick_directory_via_zenity(title: str, initial_dir: str) -> Result<Option<str>, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["--file-selection", "--directory", "--title=$title"]
+    if !initial_dir.trim().is_empty() {
+        args.push("--filename=${initial_dir.trim()}/")
+    }
+    let cmd = std.sys.Command {
+        program: "zenity"
+        args: move args
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+        raw_win_args: .None
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            if output.status is .Code { code } && code == 1 {
+                return .Ok(.None)
+            }
+            return .Err("Folder picker exited unexpectedly.")
+        }
+        std.sys.IoError { .. } => {
+            return .Err("zenity folder picker unavailable; enter a folder path manually.")
+        }
+    }
+    let picked = out.stdout.trim()
+    if picked.is_empty() {
+        return .Ok(.None)
+    }
+    .Ok(.Some(picked))
+}
+
+priv fn open_folder_in_file_manager(dir_path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let trimmed = dir_path.trim()
+    if trimmed.is_empty() {
+        return .Err("Data folder path is empty.")
+    }
+    std.sys.Fs.make_dir_all(trimmed) catch {
+        std.sys.IoError { kind, .. } => return .Err("Failed to open folder '$trimmed': $kind")
+    }
+    let cmd = std.sys.Command {
+        program: "xdg-open"
+        args: [trimmed.clone()]
+        cwd: ""
+        env: .None
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0
+        raw_win_args: .None
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: false
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, .. } => return .Err("Failed to launch file manager: $kind")
+    }
+    let _ = detach_child_pid(move child)
+    .Ok(())
+}
+
+priv fn pick_single_file_via_zenity(title: str, start_dir: str) -> Result<Option<str>, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["--file-selection", "--title=$title"]
+    if !start_dir.trim().is_empty() {
+        args.push("--filename=${start_dir.trim()}/")
+    }
+    let cmd = std.sys.Command {
+        program: "zenity"
+        args
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+        raw_win_args: .None
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            if output.status is .Code { code } && code == 1 {
+                return .Ok(.None)
+            }
+            return .Err("File picker exited unexpectedly.")
+        }
+        std.sys.IoError { .. } => {
+            return .Err("zenity file picker unavailable.")
+        }
+    }
+    let chosen = out.stdout.trim()
+    if chosen.is_empty() {
+        .Ok(.None)
+    } else {
+        .Ok(.Some(chosen))
+    }
+}
+
+priv fn refresh_watch_state_in_gui(mut s: GuiState) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if s.watch_cfg_path.is_empty() {
+        s.watch_cfg_path = default_watch_config_path()
+    }
+    s.watch_cfg = load_auto_backup_config(s.watch_cfg_path)
+    s.watch_status = read_watch_daemon_status(s.data_dir_field.value.trim())
+    s.watch_service_state = query_systemd_service_state()
+}
+
+priv fn save_watch_cfg_in_gui(mut s: GuiState, ok_msg: str) needs { std.sys.Fs, std.sys.Env } {
+    if s.watch_cfg_path.is_empty() {
+        s.watch_cfg_path = default_watch_config_path()
+    }
+    match save_auto_backup_config(s.watch_cfg_path, s.watch_cfg) {
+        .Ok(()) => show_status(mut s, ok_msg, .Ok)
+        .Err(err) => show_status(mut s, err, .Danger)
+    }
+}
+
+priv fn add_gui_watch_target(mut s: GuiState, raw_path: str) needs { std.sys.Fs, std.sys.Env } {
+    match add_watch_target(mut s.watch_cfg, raw_path, s.data_dir_field.value.trim(), s.temp_dir_field.value.trim()) {
+        .Ok(true) => save_watch_cfg_in_gui(mut s, "Added '$raw_path' to Auto-Backup watch list.")
+        .Ok(false) => show_status(mut s, "'$raw_path' is already in your Auto-Backup watch list.", .Neutral)
+        .Err(err) => show_status(mut s, "Cannot watch '$raw_path': $err", .Warn)
+    }
 }
 
 priv fn pick_files_via_zenity() -> Result<Vec<str>, str> needs { std.sys.Process } {
@@ -664,15 +847,13 @@ priv fn stop_active_stream_procs(mut s: GuiState) needs { std.sys.Process } {
     s.active_stream_title = .None
 }
 
-priv fn find_latest_file_id(s: GuiState, path: str) -> Option<str> {
+priv fn find_latest_completed_job(s: GuiState, path: str) -> Option<BackupJob> {
     let n = s.jobs.len()
     if n == 0 { return .None }
     for offset in 0..n {
         let j = s.jobs[n - 1 - offset]
         if j.source_path == path && j.status is .Completed {
-            if j.telegram_file_id is .Some(fid) && !fid.is_empty() {
-                return .Some(fid.clone())
-            }
+            return .Some(j.clone())
         }
     }
     .None
@@ -706,7 +887,14 @@ priv fn open_preview_for_path(mut s: GuiState, path: str) needs { std.sys.Fs, st
     s.preview_img_h = 0.0
     s.preview_open = true
     s.preview_path = path.clone()
-    s.preview_file_id = find_latest_file_id(s, path)
+    let latest_job = find_latest_completed_job(s, path)
+    if latest_job is .Some(job) {
+        s.preview_file_id = job.telegram_file_id.clone()
+        s.preview_sha256 = job.sha256_hex.clone()
+    } else {
+        s.preview_file_id = .None
+        s.preview_sha256 = ""
+    }
 
     let found_entry: Option<BrowserEntry> = for e in s.entries {
         if e.path == path {
@@ -736,7 +924,7 @@ priv fn open_preview_for_path(mut s: GuiState, path: str) needs { std.sys.Fs, st
             match decode_media_preview(path, 800, 600, false) {
                 .Ok(img) => {
                     set_preview_decoded(mut s, move img)
-                    s.preview_note = "Local image preview (zero download)."
+                    s.preview_note = "Local image preview."
                 }
                 .Err(err) => {
                     s.preview_note = "Preview unavailable: $err"
@@ -746,24 +934,24 @@ priv fn open_preview_for_path(mut s: GuiState, path: str) needs { std.sys.Fs, st
             match decode_media_preview(path, 800, 600, true) {
                 .Ok(img) => {
                     set_preview_decoded(mut s, move img)
-                    s.preview_note = "Video poster frame. Click Play Locally or Stream from Telegram."
+                    s.preview_note = "Local video poster frame."
                 }
                 .Err(_) => {
-                    s.preview_note = "Ready to play locally or stream via Telegram."
+                    s.preview_note = "Video file is present on local disk."
                 }
             }
         } else if s.preview_category is .Audio {
-            s.preview_note = "Audio file. Click Play Locally or Stream from Telegram."
+            s.preview_note = "Audio file is present on local disk."
         } else {
-            s.preview_note = "No inline preview for this file type."
+            s.preview_note = "File is present on local disk."
         }
     } else if s.preview_file_id is .Some(_) {
         if s.preview_category is .Image {
-            s.preview_note = "Stored in Telegram Vault. Click Load Cloud Image to preview."
+            s.preview_note = "Missing locally — backed up in Telegram. Load cloud preview or restore to any folder."
         } else if s.preview_category is .Video || s.preview_category is .Audio {
-            s.preview_note = "Stored in Telegram Vault. Stream directly over 127.0.0.1 HTTP Range without downloading the full file."
+            s.preview_note = "Missing locally — backed up in Telegram. Stream directly without downloading, or restore to any folder."
         } else {
-            s.preview_note = "Stored in Telegram Vault (not currently on local disk)."
+            s.preview_note = "Missing locally — backed up in Telegram. Restore to original location or any folder."
         }
     } else {
         s.preview_note = "File is no longer available locally."
@@ -872,7 +1060,10 @@ pub fn handle_gui_msg(
             s.in_vault_view = found_vault
             if !found_vault {
                 s.current_dir = found_dir
+            } else {
+                s.vault_category = .All
             }
+            s.visible_limit = PAGE_SIZE
             s.selected_paths = []
             refresh_browser_entries(mut s)
         }
@@ -880,14 +1071,23 @@ pub fn handle_gui_msg(
             s.in_vault_view = false
             s.current_dir = dir.clone()
             s.active_place_id = match_place_id_for_dir(s, dir)
+            s.visible_limit = PAGE_SIZE
             s.selected_paths = []
             refresh_browser_entries(mut s)
         }
         .NavigateUp => {
-            if s.in_vault_view { return }
+            if s.in_vault_view {
+                if !(s.vault_category is .All) {
+                    s.vault_category = .All
+                    s.visible_limit = PAGE_SIZE
+                    refresh_browser_entries(mut s)
+                }
+                return
+            }
             if parent_dir_of(s.current_dir) is .Some(parent) {
                 s.current_dir = parent.clone()
                 s.active_place_id = match_place_id_for_dir(s, parent)
+                s.visible_limit = PAGE_SIZE
                 s.selected_paths = []
                 refresh_browser_entries(mut s)
             }
@@ -898,14 +1098,27 @@ pub fn handle_gui_msg(
         }
         .EditSearch(change) => {
             let _ = s.search_field.apply_change(change)
+            s.visible_limit = PAGE_SIZE
             refresh_browser_entries(mut s)
         }
         .ClearSearch => {
             s.search_field.set("")
+            s.visible_limit = PAGE_SIZE
             refresh_browser_entries(mut s)
         }
         .SetViewMode(idx) => {
             s.view_mode = if idx == 1 { .Grid } else { .List }
+        }
+        .SetVaultCategory(cat) => {
+            s.vault_category = cat
+            s.visible_limit = PAGE_SIZE
+            refresh_browser_entries(mut s)
+        }
+        .LoadMoreEntries => {
+            s.visible_limit += PAGE_SIZE
+        }
+        .ShowAllEntries => {
+            s.visible_limit = s.entries.len()
         }
         .CycleSort => {
             s.sort_by = match s.sort_by {
@@ -913,10 +1126,12 @@ pub fn handle_gui_msg(
                 .Size => .Modified
                 .Modified => .Name
             }
+            s.visible_limit = PAGE_SIZE
             refresh_browser_entries(mut s)
         }
         .ToggleSortDir => {
             s.sort_asc = !s.sort_asc
+            s.visible_limit = PAGE_SIZE
             refresh_browser_entries(mut s)
         }
         .ToggleHidden => {
@@ -935,6 +1150,7 @@ pub fn handle_gui_msg(
             if s.in_vault_view { return }
             if s.entries.len() == 0 { return }
             let all_selected = for e in s.entries {
+                if e.sync_badge is .CloudOnly { .. } { continue }
                 if !is_selected(s, e.path) {
                     break false
                 }
@@ -946,6 +1162,7 @@ pub fn handle_gui_msg(
             } else {
                 let next: Vec<str> = []
                 for e in s.entries {
+                    if e.sync_badge is .CloudOnly { .. } { continue }
                     next.push(e.path.clone())
                 }
                 s.selected_paths = move next
@@ -1008,19 +1225,89 @@ pub fn handle_gui_msg(
         .LoadCloudPreview => {
             load_cloud_preview_in_gui(mut s)
         }
-        .PlayLocalFile => {
-            if !s.preview_local_exists {
-                s.preview_note = "File is not available on local disk."
+        .RequestRestoreOriginal => {
+            if s.busy || s.preview_file_id is .None { return }
+            s.busy = true
+            s.preview_note = "Restoring '${s.preview_title}' to original location..."
+            show_status(mut s, "Restoring '${s.preview_title}' from Telegram...", .Accent)
+            cmds.after(std.time.Duration { ns: 20_000_000 }, .ExecuteRestoreOriginal)
+        }
+        .ExecuteRestoreOriginal => {
+            s.busy = false
+            let .Some(remote_id) = s.preview_file_id else {
+                show_status(mut s, "No Telegram file_id recorded for this item.", .Warn)
                 return
             }
-            match launch_mpv_detached(s.preview_path, s.preview_title) {
-                .Ok(pid) => {
-                    s.player_pid = .Some(pid)
-                    s.preview_note = "Playing locally in mpv (zero download)."
+            let cfg = build_config_from_gui(s) catch {
+                err => {
+                    let msg_txt = format_config_error(err)
+                    s.preview_note = msg_txt.clone()
+                    show_status(mut s, msg_txt, .Danger)
+                    return
+                }
+            }
+            let target = if parent_dir_of(s.preview_path) is .Some(parent) {
+                resolve_restore_destination(parent, s.preview_title)
+            } else {
+                s.preview_path.clone()
+            }
+            match run_restore_helper(cfg, remote_id, target, s.preview_sha256) {
+                .Ok(saved) => {
+                    s.preview_local_exists = true
+                    refresh_browser_entries(mut s)
+                    s.preview_note = "Restored to $saved (SHA-256 verified)."
+                    show_status(mut s, "Restored to $saved (SHA-256 verified).", .Ok)
                 }
                 .Err(err) => {
+                    s.preview_note = "Restore failed: $err"
+                    show_status(mut s, "Restore failed: $err", .Danger)
+                }
+            }
+        }
+        .RequestRestoreToFolder => {
+            if s.busy || s.preview_file_id is .None { return }
+            let start_dir = if s.in_vault_view { s.home_dir.clone() } else { s.current_dir.clone() }
+            match pick_directory_via_zenity("Choose restore folder", start_dir) {
+                .Ok(.Some(dir)) => {
+                    let dest = resolve_restore_destination(dir, s.preview_title)
+                    s.busy = true
+                    s.preview_note = "Restoring '${s.preview_title}' to $dest..."
+                    show_status(mut s, "Restoring '${s.preview_title}' from Telegram...", .Accent)
+                    cmds.after(std.time.Duration { ns: 20_000_000 }, .ExecuteRestoreToFolder(dest))
+                }
+                .Ok(.None) => ()
+                .Err(err) => {
                     s.preview_note = err.clone()
-                    show_status(mut s, err, .Danger)
+                    show_status(mut s, err, .Warn)
+                }
+            }
+        }
+        .ExecuteRestoreToFolder(dest) => {
+            s.busy = false
+            let .Some(remote_id) = s.preview_file_id else {
+                show_status(mut s, "No Telegram file_id recorded for this item.", .Warn)
+                return
+            }
+            let cfg = build_config_from_gui(s) catch {
+                err => {
+                    let msg_txt = format_config_error(err)
+                    s.preview_note = msg_txt.clone()
+                    show_status(mut s, msg_txt, .Danger)
+                    return
+                }
+            }
+            match run_restore_helper(cfg, remote_id, dest, s.preview_sha256) {
+                .Ok(saved) => {
+                    if saved == s.preview_path {
+                        s.preview_local_exists = true
+                    }
+                    refresh_browser_entries(mut s)
+                    s.preview_note = "Restored to $saved (SHA-256 verified)."
+                    show_status(mut s, "Restored to $saved (SHA-256 verified).", .Ok)
+                }
+                .Err(err) => {
+                    s.preview_note = "Restore failed: $err"
+                    show_status(mut s, "Restore failed: $err", .Danger)
                 }
             }
         }
@@ -1044,20 +1331,187 @@ pub fn handle_gui_msg(
                 s.settings_open = false
             }
             s.preview_open = false
+            s.autobackup_open = false
             load_jobs_into_state(mut s)
             s.transfers_open = true
         }
         .CloseTransfers => {
             s.transfers_open = false
         }
+        .OpenAutoBackup => {
+            if s.settings_open {
+                absorb_pending_secrets(mut s)
+                s.settings_open = false
+            }
+            s.preview_open = false
+            s.transfers_open = false
+            refresh_watch_state_in_gui(mut s)
+            s.autobackup_open = true
+        }
+        .CloseAutoBackup => {
+            s.autobackup_open = false
+        }
+        .ToggleAutoBackupEnabled => {
+            s.watch_cfg.enabled = !s.watch_cfg.enabled
+            let msg_txt = if s.watch_cfg.enabled {
+                "Auto-Backup enabled."
+            } else {
+                "Auto-Backup paused."
+            }
+            save_watch_cfg_in_gui(mut s, msg_txt)
+        }
+        .WatchAddFolder => {
+            let start_dir = if s.in_vault_view { s.home_dir.clone() } else { s.current_dir.clone() }
+            match pick_directory_via_zenity("Choose folder to auto-back up", start_dir) {
+                .Ok(.Some(dir)) => add_gui_watch_target(mut s, dir)
+                .Ok(.None) => ()
+                .Err(err) => show_status(mut s, err, .Warn)
+            }
+        }
+        .WatchAddFile => {
+            let start_dir = if s.in_vault_view { s.home_dir.clone() } else { s.current_dir.clone() }
+            match pick_single_file_via_zenity("Choose file to auto-back up", start_dir) {
+                .Ok(.Some(file_path)) => add_gui_watch_target(mut s, file_path)
+                .Ok(.None) => ()
+                .Err(err) => show_status(mut s, err, .Warn)
+            }
+        }
+        .WatchCurrentFolder => {
+            if !s.in_vault_view && !s.current_dir.is_empty() {
+                add_gui_watch_target(mut s, s.current_dir.clone())
+            }
+        }
+        .WatchRemoveTarget(path) => {
+            if remove_watch_target(mut s.watch_cfg, path) {
+                save_watch_cfg_in_gui(mut s, "Removed '$path' from Auto-Backup.")
+            }
+        }
+        .WatchToggleTarget(path) => {
+            if toggle_watch_target(mut s.watch_cfg, path) is .Some(now_on) {
+                let lbl = if now_on { "Resumed" } else { "Paused" }
+                save_watch_cfg_in_gui(mut s, "$lbl Auto-Backup for '$path'.")
+            }
+        }
+        .InstallWatchService => {
+            match install_systemd_user_service() {
+                .Ok(unit_path) => {
+                    s.watch_service_state = query_systemd_service_state()
+                    s.watch_status = read_watch_daemon_status(s.data_dir_field.value.trim())
+                    show_status(mut s, "Background service enabled ($unit_path).", .Ok)
+                }
+                .Err(err) => show_status(mut s, err, .Danger)
+            }
+        }
+        .StartWatchService => {
+            match start_systemd_service() {
+                .Ok(()) => {
+                    s.watch_service_state = query_systemd_service_state()
+                    s.watch_status = read_watch_daemon_status(s.data_dir_field.value.trim())
+                    show_status(mut s, "Background Auto-Backup service started.", .Ok)
+                }
+                .Err(err) => show_status(mut s, err, .Danger)
+            }
+        }
+        .StopWatchService => {
+            match stop_systemd_service() {
+                .Ok(()) => {
+                    s.watch_service_state = query_systemd_service_state()
+                    s.watch_status = read_watch_daemon_status(s.data_dir_field.value.trim())
+                    show_status(mut s, "Background Auto-Backup service stopped.", .Neutral)
+                }
+                .Err(err) => show_status(mut s, err, .Danger)
+            }
+        }
+        .UninstallWatchService => {
+            match uninstall_systemd_user_service() {
+                .Ok(()) => {
+                    s.watch_service_state = query_systemd_service_state()
+                    s.watch_status = read_watch_daemon_status(s.data_dir_field.value.trim())
+                    show_status(mut s, "Background Auto-Backup service uninstalled.", .Neutral)
+                }
+                .Err(err) => show_status(mut s, err, .Danger)
+            }
+        }
+        .PollDaemonStatus => {
+            if s.busy { return }
+            s.watch_status = read_watch_daemon_status(s.data_dir_field.value.trim())
+            s.watch_service_state = query_systemd_service_state()
+            if !s.state_file.is_empty() {
+                let st_opt = (try std.sys.Fs.stat(s.state_file)).ok()
+                if st_opt is .Some(st) && st.modified.ns != s.last_state_mtime_ns {
+                    s.last_state_mtime_ns = st.modified.ns
+                    load_jobs_into_state(mut s)
+                    refresh_browser_entries(mut s)
+                }
+            }
+        }
         .OpenSettings => {
             s.transfers_open = false
+            s.autobackup_open = false
             s.preview_open = false
+            s.cache_size_bytes = measure_dir_bytes(s.temp_dir_field.value.trim(), 6)
             s.settings_open = true
         }
         .CloseSettings => {
             absorb_pending_secrets(mut s)
             s.settings_open = false
+        }
+        .ToggleAdvancedSettings => {
+            s.advanced_settings_open = !s.advanced_settings_open
+        }
+        .ClearCacheNow => {
+            let td = s.temp_dir_field.value.trim()
+            match clear_cache_dir_safely(td, s.home_dir) {
+                .Ok(freed) => {
+                    s.cache_size_bytes = measure_dir_bytes(td, 6)
+                    show_status(mut s, "Cleared ${format_bytes(freed)} of cached files.", .Ok)
+                }
+                .Err(err) => {
+                    show_status(mut s, err, .Danger)
+                }
+            }
+        }
+        .OpenDataFolder => {
+            match open_folder_in_file_manager(s.data_dir_field.value) {
+                .Ok(_) => ()
+                .Err(err) => show_status(mut s, err, .Warn)
+            }
+        }
+        .BrowseDataDir => {
+            match pick_directory_via_zenity("Select TGCloud data folder", s.data_dir_field.value) {
+                .Ok(.Some(dir)) => {
+                    s.data_dir_field.set(dir)
+                    s.state_file = std.path.join(dir, "backup-jobs.json")
+                    show_status(mut s, "Data folder updated. Click Save Settings to persist.", .Accent)
+                }
+                .Ok(.None) => ()
+                .Err(err) => show_status(mut s, err, .Warn)
+            }
+        }
+        .BrowseTempDir => {
+            match pick_directory_via_zenity("Select TGCloud cache folder", s.temp_dir_field.value) {
+                .Ok(.Some(dir)) => {
+                    if is_unsafe_temp_dir(dir, s.home_dir) {
+                        show_status(mut s, "Choose a dedicated cache subfolder (not /, /tmp, or your Home folder).", .Warn)
+                    } else {
+                        s.temp_dir_field.set(dir)
+                        s.cache_size_bytes = measure_dir_bytes(dir, 6)
+                        show_status(mut s, "Cache folder updated. Click Save Settings to persist.", .Accent)
+                    }
+                }
+                .Ok(.None) => ()
+                .Err(err) => show_status(mut s, err, .Warn)
+            }
+        }
+        .ResetStorageDefaults => {
+            let def_data = default_data_root()
+            let def_temp = default_temp_root()
+            s.port_field.set("0")
+            s.data_dir_field.set(def_data)
+            s.temp_dir_field.set(def_temp)
+            s.state_file = std.path.join(def_data, "backup-jobs.json")
+            s.cache_size_bytes = measure_dir_bytes(def_temp, 6)
+            show_status(mut s, "Storage defaults restored. Click Save Settings to persist.", .Accent)
         }
         .DismissBanner => {
             s.show_banner = false
@@ -1092,6 +1546,11 @@ pub fn handle_gui_msg(
         .EditBotToken(c) => { let _ = s.bot_token_field.apply_change(c) }
         .ApplySettings => {
             absorb_pending_secrets(mut s)
+            let td = s.temp_dir_field.value.trim()
+            if is_unsafe_temp_dir(td, s.home_dir) {
+                show_status(mut s, "Invalid cache folder: choose a dedicated subfolder (not /, /tmp, or your Home folder).", .Danger)
+                return
+            }
             let dd = s.data_dir_field.value.trim()
             if !dd.is_empty() {
                 s.state_file = std.path.join(dd, "backup-jobs.json")
@@ -1109,6 +1568,7 @@ pub fn handle_gui_msg(
                     return
                 }
             }
+            s.cache_size_bytes = measure_dir_bytes(td, 6)
             load_jobs_into_state(mut s)
             refresh_browser_entries(mut s)
             show_status(mut s, "Settings saved privately (0600) to $cfg_path (secrets redacted).", .Ok)
@@ -1129,6 +1589,7 @@ priv fn status_badge_info(status: JobStatus) -> (str, ui.kit.BadgeTone) {
 priv fn sync_badge_display(badge: SyncBadge) -> (str, ui.kit.BadgeTone) {
     match badge {
         .Synced { msg_id } => if msg_id > 0 { ("Synced #$msg_id", .Ok) } else { ("Synced", .Ok) }
+        .CloudOnly { msg_id } => if msg_id > 0 { ("Cloud Only #$msg_id", .Warn) } else { ("Cloud Only", .Warn) }
         .Changed => ("Changed", .Warn)
         .Queued => ("Queued", .Accent)
         .RetryPending => ("Retry", .Warn)
@@ -1199,6 +1660,15 @@ priv fn draw_header(s: GuiState, mut v: ui.View<GuiMsg>) {
     let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
     let due_count = s.summary.queued + s.summary.retry_pending
     let transfers_label = if due_count > 0 { "Transfers ($due_count)" } else { "Transfers" }
+    let watch_active = s.watch_cfg.enabled && (s.watch_status.state == "watching" || s.watch_status.state == "uploading")
+    let auto_label = if s.watch_status.state == "uploading" {
+        "Auto-Backup…"
+    } else if watch_active {
+        "Auto-Backup (On)"
+    } else {
+        "Auto-Backup"
+    }
+    let auto_kind: ui.kit.ButtonKind = if watch_active { .Primary } else { .Secondary }
 
     v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 12.0, style: bar_st }) { mut v =>
         draw_brand_emblem(mut v, s.dark_mode)
@@ -1219,6 +1689,7 @@ priv fn draw_header(s: GuiState, mut v: ui.View<GuiMsg>) {
             ui.kit.button(mut v, "stop_stream", "Stop", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .StopActiveStream)
         }
         ui.kit.button(mut v, "verify_btn", if s.busy { "Working..." } else { "Verify" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestVerify)
+        ui.kit.button(mut v, "auto_btn", auto_label, ui.kit.ButtonStyle { kind: auto_kind, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .OpenAutoBackup)
         ui.kit.button(mut v, "transfers_btn", transfers_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .OpenTransfers)
         ui.kit.button(mut v, "settings_btn", "Settings", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .OpenSettings)
         ui.kit.button(mut v, "theme_btn", if s.dark_mode { "Light" } else { "Dark" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ToggleTheme)
@@ -1338,6 +1809,16 @@ priv fn draw_sidebar(s: GuiState, mut v: ui.View<GuiMsg>) {
                 }
                 v.text("srv_txt", "127.0.0.1 · ${s.server_status}", muted_st)
             }
+            let auto_summary = if s.watch_status.state == "uploading" {
+                "Auto: Uploading…"
+            } else if s.watch_cfg.enabled && s.watch_status.state == "watching" {
+                "Auto: Watching · ${s.watch_cfg.targets.len()} path(s)"
+            } else if s.watch_cfg.enabled {
+                "Auto: Ready (${s.watch_cfg.targets.len()} path(s))"
+            } else {
+                "Auto: Off"
+            }
+            v.text("auto_txt", auto_summary, muted_st)
         }
     }
 }
@@ -1371,14 +1852,26 @@ priv fn draw_status_strip(s: GuiState, mut v: ui.View<GuiMsg>) {
 priv fn draw_breadcrumb_row(s: GuiState, mut v: ui.View<GuiMsg>) {
     let t = app_theme(s.dark_mode)
     let sep_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
-    let can_up = !s.in_vault_view && parent_dir_of(s.current_dir) is .Some(_)
+    let can_up = if s.in_vault_view {
+        !(s.vault_category is .All)
+    } else {
+        parent_dir_of(s.current_dir) is .Some(_)
+    }
 
     v.row("crumbs_row", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 6.0 }) { mut v =>
         ui.kit.button(mut v, "up_btn", "↑", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !can_up }, if s.dark_mode { .Dark } else { .Light }, .NavigateUp)
         if s.in_vault_view {
-            let vault_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
-            v.text("vault_title", "Telegram Vault", vault_st)
-            ui.kit.badge(mut v, "vault_b", "${s.entries.len()} files", .Ok, if s.dark_mode { .Dark } else { .Light })
+            if s.vault_category is .All {
+                let vault_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+                v.text("vault_title", "Telegram Vault", vault_st)
+                let total_label = "${s.vault_stats.total_count} files · ${format_bytes(s.vault_stats.total_bytes)}"
+                ui.kit.badge(mut v, "vault_b", total_label, .Ok, if s.dark_mode { .Dark } else { .Light })
+            } else {
+                ui.kit.button(mut v, "vault_root", "Telegram Vault", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .SetVaultCategory(.All))
+                v.text_box("vsep", "›", .Hug, .Hug, sep_st)
+                ui.kit.button(mut v, "vault_cur", vault_category_label(s.vault_category), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .SetVaultCategory(s.vault_category))
+                ui.kit.badge(mut v, "vault_b", "${s.entries.len()} files", .Ok, if s.dark_mode { .Dark } else { .Light })
+            }
         } else {
             let crumbs = build_breadcrumbs(s.current_dir, s.home_dir)
             for i in 0..crumbs.len() {
@@ -1392,6 +1885,13 @@ priv fn draw_breadcrumb_row(s: GuiState, mut v: ui.View<GuiMsg>) {
             }
         }
         v.space()
+        if !s.in_vault_view && !s.current_dir.is_empty() {
+            if is_path_watched(s.watch_cfg, s.current_dir) {
+                ui.kit.badge(mut v, "watched_b", "Auto-Backed Up", .Ok, if s.dark_mode { .Dark } else { .Light })
+            } else {
+                ui.kit.button(mut v, "watch_here", "+ Auto-Backup", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .WatchCurrentFolder)
+            }
+        }
         ui.kit.button(mut v, "add_ext", "Add Files...", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .PickFiles)
         ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .RefreshDir)
     }
@@ -1452,9 +1952,10 @@ priv fn draw_list_row(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, entry: Brow
     let (badge_lbl, badge_tone) = sync_badge_display(entry.sync_badge)
     let size_text = if entry.is_dir { "—" } else { format_bytes(entry.size) }
     let mod_text = format_relative_time(entry.modified_ns, s.now_wall_ns)
+    let is_cloud_only = entry.sync_badge is .CloudOnly { .. }
     let row_click_msg: GuiMsg = if entry.is_dir {
         .NavigateDir(entry.path.clone())
-    } else if s.in_vault_view {
+    } else if s.in_vault_view || is_cloud_only {
         .OpenPreview(entry.path.clone())
     } else {
         .ToggleSelect(entry.path.clone())
@@ -1465,7 +1966,9 @@ priv fn draw_list_row(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, entry: Brow
             ui.kit.divider_h(mut v, "d", if s.dark_mode { .Dark } else { .Light })
         }
         v.grid("g", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 6.0, style: row_st }, list_tracks()) { mut v =>
-            if s.in_vault_view {
+            if is_cloud_only {
+                ui.kit.badge(mut v, "cl", "↓", .Warn, if s.dark_mode { .Dark } else { .Light })
+            } else if s.in_vault_view {
                 ui.kit.badge(mut v, "ok", "✓", .Ok, if s.dark_mode { .Dark } else { .Light })
             } else {
                 let cstate: ui.kit.CheckState = if selected { .Checked } else { .Unchecked }
@@ -1507,9 +2010,10 @@ priv fn draw_grid_card(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, entry: Bro
     } else {
         "${format_bytes(entry.size)} · ${format_relative_time(entry.modified_ns, s.now_wall_ns)}"
     }
+    let is_cloud_only = entry.sync_badge is .CloudOnly { .. }
     let body_msg: GuiMsg = if entry.is_dir {
         .NavigateDir(entry.path.clone())
-    } else if s.in_vault_view {
+    } else if s.in_vault_view || is_cloud_only {
         .OpenPreview(entry.path.clone())
     } else {
         .ToggleSelect(entry.path.clone())
@@ -1517,7 +2021,7 @@ priv fn draw_grid_card(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, entry: Bro
 
     v.col_ix(idx, ui.Box { w: .Fill, h: .Fixed { pt: 152.0 }, gap: 8.0, style: card_st }) { mut v =>
         v.row("top", ui.Box { w: .Fill, align: .Center }) { mut v =>
-            if !s.in_vault_view {
+            if !s.in_vault_view && !is_cloud_only {
                 let cstate: ui.kit.CheckState = if selected { .Checked } else { .Unchecked }
                 ui.kit.checkbox(mut v, "cb", "", cstate, .ToggleSelect(entry.path.clone()), if s.dark_mode { .Dark } else { .Light })
             }
@@ -1530,6 +2034,108 @@ priv fn draw_grid_card(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, entry: Bro
             v.text("nm", entry.name, name_st)
             v.text("mt", sub_text, meta_st)
         }
+    }
+}
+
+priv fn vault_chip_category(cat: VaultCategory) -> FileCategory {
+    match cat {
+        .Images => .Image
+        .Videos => .Video
+        .Documents => .Document
+        .Audio => .Audio
+        .Archives => .Archive
+        .CloudOnly => .Archive
+        _ => .Other
+    }
+}
+
+priv fn draw_vault_category_strip(s: GuiState, mut v: ui.View<GuiMsg>) {
+    if !s.in_vault_view { return }
+    let cats: [VaultCategory; 8] = [
+        .All, .Images, .Videos, .Documents, .Audio, .Archives, .Other, .CloudOnly,
+    ]
+    v.row("vault_cats", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        for i in 0..cats.len() {
+            let cat = cats[i]
+            let count = s.vault_stats.count_for(cat)
+            let show_it = match cat {
+                .All | .Images | .Videos | .Documents | .Audio | .Archives => true
+                .Other | .CloudOnly => count > 0 || s.vault_category == cat
+            }
+            if !show_it { continue }
+            let kind: ui.kit.ButtonKind = if s.vault_category == cat { .Primary } else { .Secondary }
+            let lbl = "${vault_category_label(cat)} ($count)"
+            ui.kit.button(mut v, "vc_$i", lbl, ui.kit.ButtonStyle { kind, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .SetVaultCategory(cat))
+        }
+    }
+}
+
+priv fn draw_vault_category_cards(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = app_theme(s.dark_mode)
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        hover_bg: .Some(t.subtle.with_alpha(0.12))
+        border_w: 1.0
+        border: .Some(t.subtle.with_alpha(0.24))
+        radius: 10.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let sec_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) })
+    let buckets: [VaultCategory; 7] = [
+        .Images, .Videos, .Documents, .Audio, .Archives, .Other, .CloudOnly,
+    ]
+    let non_empty: Vec<VaultCategory> = []
+    for b in buckets {
+        if s.vault_stats.count_for(b) > 0 {
+            non_empty.push(b)
+        }
+    }
+    if non_empty.len() == 0 { return }
+
+    let cols: [ui.GridTrack; 4] = [
+        .Fr { n: 1.0 },
+        .Fr { n: 1.0 },
+        .Fr { n: 1.0 },
+        .Fr { n: 1.0 },
+    ]
+    v.col("vault_overview", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.text("vh", "CATEGORIES", sec_st)
+        v.grid("vcards", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, cols) { mut v =>
+            for i in 0..non_empty.len() {
+                let cat = non_empty[i]
+                let cnt = s.vault_stats.count_for(cat)
+                let bytes = s.vault_stats.bytes_for(cat)
+                let file_word = if cnt == 1 { "file" } else { "files" }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 64.0 }, align: .Center, gap: 10.0, style: card_st }) { mut v =>
+                    v.on_click(.SetVaultCategory(cat))
+                    if cat is .CloudOnly {
+                        ui.kit.badge(mut v, "co_ic", "↓", .Warn, if s.dark_mode { .Dark } else { .Light })
+                    } else {
+                        draw_category_chip(mut v, "ic", vault_chip_category(cat), 36.0, 9.5, s.dark_mode)
+                    }
+                    v.col("meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("t", vault_category_label(cat), title_st)
+                        v.text("s", "$cnt $file_word · ${format_bytes(bytes)}", sub_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_pagination_bar(s: GuiState, shown: u64, mut v: ui.View<GuiMsg>) {
+    let total = s.entries.len()
+    if shown >= total { return }
+    let t = app_theme(s.dark_mode)
+    let remaining = total - shown
+    let next_chunk = std.num.min<u64>(remaining, PAGE_SIZE)
+    let muted_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    v.row("pager", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+        v.text("pg_info", "Showing $shown of $total files", muted_st)
+        ui.kit.button(mut v, "load_more", "Load $next_chunk More", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .LoadMoreEntries)
+        ui.kit.button(mut v, "show_all", "Show All", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ShowAllEntries)
     }
 }
 
@@ -1557,6 +2163,8 @@ priv fn draw_browser_viewport(s: GuiState, mut v: ui.View<GuiMsg>) {
     if s.entries.len() == 0 {
         let empty_msg = if !s.search_field.value.is_empty() {
             "No files match '${s.search_field.value}'."
+        } else if s.in_vault_view && !(s.vault_category is .All) {
+            "No ${vault_category_label(s.vault_category)} backed up yet."
         } else if s.in_vault_view {
             "No completed Telegram backups yet. Select files in Places and click Back Up to Telegram."
         } else {
@@ -1566,38 +2174,54 @@ priv fn draw_browser_viewport(s: GuiState, mut v: ui.View<GuiMsg>) {
             v.text("em", empty_msg, muted_st)
             if !s.search_field.value.is_empty() {
                 ui.kit.button(mut v, "clr", "Clear filter", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ClearSearch)
+            } else if s.in_vault_view && !(s.vault_category is .All) {
+                ui.kit.button(mut v, "all_cat", "Show All Files", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .SetVaultCategory(.All))
             }
         }
         return
     }
 
-    if s.view_mode is .List {
-        v.col("list_box", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: wrap_st }) { mut v =>
-            v.grid("cols_head", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(6.0, 0.0) }, list_tracks()) { mut v =>
-                v.text("c0", "", head_st)
-                v.text("c1", "NAME", head_st)
-                v.text("c2", "SIZE", head_st)
-                v.text("c3", "MODIFIED", head_st)
-                v.text("c4", "TELEGRAM SYNC", head_st)
-            }
-            ui.kit.divider_h(mut v, "hd", if s.dark_mode { .Dark } else { .Light })
-            v.scroll("file_list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                for i in 0..s.entries.len() {
-                    draw_list_row(s, mut v, i, s.entries[i])
+    let show_cards = s.in_vault_view && s.vault_category is .All && s.search_field.value.trim().is_empty() && s.vault_stats.total_count > 0
+    let shown = std.num.min<u64>(s.entries.len(), s.visible_limit)
+    let sec_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) })
+
+    v.col("viewport_col", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        if show_cards {
+            draw_vault_category_cards(s, mut v)
+            v.text("recent_h", "ALL BACKED-UP FILES", sec_st)
+        }
+        if s.view_mode is .List {
+            v.col("list_box", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: wrap_st }) { mut v =>
+                v.grid("cols_head", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(6.0, 0.0) }, list_tracks()) { mut v =>
+                    v.text("c0", "", head_st)
+                    v.text("c1", "NAME", head_st)
+                    v.text("c2", "SIZE", head_st)
+                    v.text("c3", "MODIFIED", head_st)
+                    v.text("c4", "TELEGRAM SYNC", head_st)
+                }
+                ui.kit.divider_h(mut v, "hd", if s.dark_mode { .Dark } else { .Light })
+                v.scroll("file_list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    for i in 0..shown {
+                        draw_list_row(s, mut v, i, s.entries[i])
+                    }
+                    draw_pagination_bar(s, shown, mut v)
                 }
             }
-        }
-    } else {
-        let grid_cols: [ui.GridTrack; 4] = [
-            .Fr { n: 1.0 },
-            .Fr { n: 1.0 },
-            .Fr { n: 1.0 },
-            .Fr { n: 1.0 },
-        ]
-        v.scroll("file_grid", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.grid("cards", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets.all(2.0) }, grid_cols) { mut v =>
-                for i in 0..s.entries.len() {
-                    draw_grid_card(s, mut v, i, s.entries[i])
+        } else {
+            let grid_cols: [ui.GridTrack; 4] = [
+                .Fr { n: 1.0 },
+                .Fr { n: 1.0 },
+                .Fr { n: 1.0 },
+                .Fr { n: 1.0 },
+            ]
+            v.scroll("file_grid", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("grid_wrap", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.grid("cards", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets.all(2.0) }, grid_cols) { mut v =>
+                        for i in 0..shown {
+                            draw_grid_card(s, mut v, i, s.entries[i])
+                        }
+                    }
+                    draw_pagination_bar(s, shown, mut v)
                 }
             }
         }
@@ -1666,6 +2290,120 @@ priv fn draw_job_row(mut v: ui.View<GuiMsg>, idx: u64, job: BackupJob, dark: boo
     }
 }
 
+priv fn watch_state_badge(state: str) -> (str, ui.kit.BadgeTone) {
+    match state {
+        "watching" => ("Watching", .Ok)
+        "uploading" => ("Uploading", .Accent)
+        "paused" => ("Paused", .Warn)
+        "waiting_lock" => ("Lock Busy", .Warn)
+        "error" => ("Error", .Danger)
+        _ => ("Stopped", .Neutral)
+    }
+}
+
+priv fn watch_service_badge(st: ServiceState) -> (str, ui.kit.BadgeTone) {
+    match st {
+        .Active => ("Service: Active", .Ok)
+        .Inactive => ("Service: Inactive", .Warn)
+        .NotInstalled => ("Service: Not Installed", .Neutral)
+        .Unavailable => ("No systemd", .Neutral)
+    }
+}
+
+priv fn draw_autobackup_drawer(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = app_theme(s.dark_mode)
+    let muted = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let path_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let err_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(ui.Color.from_rgb(0xf87171u32, 1.0)) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.subtle.with_alpha(0.24))
+        radius: 10.0
+        pad: ui.Insets.all(12.0)
+    })
+    let (d_lbl, d_tone) = watch_state_badge(s.watch_status.state)
+    let (svc_lbl, svc_tone) = watch_service_badge(s.watch_service_state)
+    let spec = ui.kit.DrawerSpec { edge: .Right, size: 480.0, dismiss_on_scrim: true, dismiss_on_escape: true }
+
+    ui.kit.drawer(mut v, "autobackup_drawer", s.autobackup_open, "Auto-Backup", if s.dark_mode { .Dark } else { .Light }, spec, .CloseAutoBackup) { mut v =>
+        v.col("status_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+            v.row("badges", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                ui.kit.badge(mut v, "dst", d_lbl, d_tone, if s.dark_mode { .Dark } else { .Light })
+                ui.kit.badge(mut v, "svc", svc_lbl, svc_tone, if s.dark_mode { .Dark } else { .Light })
+                v.space()
+                let srv_lbl = if s.watch_status.server_running { "Bot API: Running" } else { "Bot API: Idle" }
+                let srv_tone: ui.kit.BadgeTone = if s.watch_status.server_running { .Accent } else { .Neutral }
+                ui.kit.badge(mut v, "srv", srv_lbl, srv_tone, if s.dark_mode { .Dark } else { .Light })
+            }
+            v.text("meta", "Uploaded: ${s.watch_status.uploaded_count} · Pending: ${s.watch_status.pending_changes} · Watched: ${s.watch_cfg.targets.len()}", muted)
+            if s.watch_status.last_error is .Some(err_txt) {
+                v.text("err", err_txt, err_st)
+            }
+            v.row("svc_btns", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                match s.watch_service_state {
+                    .NotInstalled => {
+                        ui.kit.button(mut v, "inst_svc", "Enable Background Service", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .InstallWatchService)
+                    }
+                    .Active => {
+                        ui.kit.button(mut v, "stop_svc", "Stop Service", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .StopWatchService)
+                        ui.kit.button(mut v, "uninst_svc", "Uninstall", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .UninstallWatchService)
+                    }
+                    .Inactive => {
+                        ui.kit.button(mut v, "start_svc", "Start Service", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .StartWatchService)
+                        ui.kit.button(mut v, "uninst_svc", "Uninstall", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .UninstallWatchService)
+                    }
+                    .Unavailable => {
+                        v.text("no_sysd", "Run 'tgcloud watch run' manually (systemctl unavailable).", muted)
+                    }
+                }
+            }
+        }
+
+        ui.kit.switch(mut v, "auto_enable", "Auto-Backup Enabled", s.watch_cfg.enabled, .ToggleAutoBackupEnabled, if s.dark_mode { .Dark } else { .Light })
+
+        v.row("add_btns", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "add_dir", "+ Watch Folder…", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .WatchAddFolder)
+            ui.kit.button(mut v, "add_file", "+ Watch File…", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .WatchAddFile)
+            if !s.in_vault_view && !s.current_dir.is_empty() && !is_path_watched(s.watch_cfg, s.current_dir) {
+                ui.kit.button(mut v, "add_cur", "+ Current", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .WatchCurrentFolder)
+            }
+        }
+
+        ui.kit.divider_h(mut v, "wd", if s.dark_mode { .Dark } else { .Light })
+
+        if s.watch_cfg.targets.len() == 0 {
+            v.text("empty", "No paths watched yet. Add a folder or file to back up changes automatically.", muted)
+        } else {
+            v.scroll("targets_list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                for i in 0..s.watch_cfg.targets.len() {
+                    let target = s.watch_cfg.targets[i]
+                    let tpath = target.path.clone()
+                    let rpath = target.path.clone()
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets.xy(2.0, 4.0) }) { mut v =>
+                        if i > 0 {
+                            ui.kit.divider_h(mut v, "d", if s.dark_mode { .Dark } else { .Light })
+                        }
+                        v.row("trow", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                            v.col("sw_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                ui.kit.switch_compact(mut v, "sw", target.path, target.enabled, .WatchToggleTarget(tpath), if s.dark_mode { .Dark } else { .Light })
+                            }
+                            ui.kit.button(mut v, "rm", "×", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .WatchRemoveTarget(rpath))
+                        }
+                    }
+                }
+            }
+        }
+
+        v.text("foot_note", "Waits 3s after writes settle, ignores temp/build files, stops the local Bot API server after 60s idle, and keeps Telegram backups (Cloud Only) on local delete.", muted)
+        v.row("close_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+            v.text("cfg_path", "Paths: ${s.watch_cfg_path}", path_st)
+            v.space()
+            ui.kit.button(mut v, "done", "Done", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .CloseAutoBackup)
+        }
+    }
+}
+
 priv fn draw_transfers_drawer(s: GuiState, mut v: ui.View<GuiMsg>) {
     let t = app_theme(s.dark_mode)
     let muted = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
@@ -1716,34 +2454,32 @@ priv fn draw_settings_row(mut v: ui.View<GuiMsg>, key: str, label: str, dark: bo
 priv fn draw_settings_drawer(s: GuiState, mut v: ui.View<GuiMsg>) {
     let t = app_theme(s.dark_mode)
     let muted = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let card_title = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.subtle.with_alpha(0.24))
+        radius: 10.0
+        pad: ui.Insets.all(12.0)
+    })
     let has_hash = !s.api_hash_secret.expose().is_empty()
     let has_tok = !s.bot_token_secret.expose().is_empty()
     let spec = ui.kit.DrawerSpec { edge: .Right, size: 480.0, dismiss_on_scrim: true, dismiss_on_escape: true }
 
-    ui.kit.drawer(mut v, "settings_drawer", s.settings_open, "Settings · Local Bot API", if s.dark_mode { .Dark } else { .Light }, spec, .CloseSettings) { mut v =>
-        v.text("policy", "Loopback only (127.0.0.1). api.telegram.org is blocked. Existing secrets remain redacted.", muted)
+    ui.kit.drawer(mut v, "settings_drawer", s.settings_open, "Settings", if s.dark_mode { .Dark } else { .Light }, spec, .CloseSettings) { mut v =>
+        v.text("policy", "Loopback only (127.0.0.1). api.telegram.org is blocked. Existing secrets stay redacted.", muted)
         v.row("secret_badges", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             ui.kit.badge(mut v, "h_stat", if has_hash { "API Hash: Set (redacted)" } else { "API Hash: Missing" }, if has_hash { .Ok } else { .Warn }, if s.dark_mode { .Dark } else { .Light })
             ui.kit.badge(mut v, "t_stat", if has_tok { "Bot Token: Set (redacted)" } else { "Bot Token: Missing" }, if has_tok { .Ok } else { .Warn }, if s.dark_mode { .Dark } else { .Light })
         }
-        v.text("bin_info", "Binary: ${s.binary_status}", muted)
         ui.kit.divider_h(mut v, "sd", if s.dark_mode { .Dark } else { .Light })
         v.scroll("settings_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.col("form", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                 draw_settings_row(mut v, "ch", "Private Channel ID (e.g. -100...)", s.dark_mode) { mut v =>
                     ui.kit.field(mut v, "ch_f", "Channel ID", s.channel_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditChannel(move c) }
                 }
-                v.row("api_row", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
-                    v.col("aid_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                        draw_settings_row(mut v, "aid", "Telegram API ID", s.dark_mode) { mut v =>
-                            ui.kit.field(mut v, "aid_f", "API ID", s.api_id_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditApiId(move c) }
-                        }
-                    }
-                    v.col("port_col", ui.Box { w: .Fixed { pt: 140.0 }, h: .Hug }) { mut v =>
-                        draw_settings_row(mut v, "port", "Port (0 = auto)", s.dark_mode) { mut v =>
-                            ui.kit.field(mut v, "port_f", "Port", s.port_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditPort(move c) }
-                        }
-                    }
+                draw_settings_row(mut v, "aid", "Telegram API ID", s.dark_mode) { mut v =>
+                    ui.kit.field(mut v, "aid_f", "API ID", s.api_id_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditApiId(move c) }
                 }
                 draw_settings_row(mut v, "hash_ov", "Override API Hash (write-only; blank keeps current)", s.dark_mode) { mut v =>
                     ui.kit.field(mut v, "hash_f", "API Hash override", s.api_hash_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditApiHash(move c) }
@@ -1751,15 +2487,63 @@ priv fn draw_settings_drawer(s: GuiState, mut v: ui.View<GuiMsg>) {
                 draw_settings_row(mut v, "tok_ov", "Override Bot Token (write-only; blank keeps current)", s.dark_mode) { mut v =>
                     ui.kit.field(mut v, "tok_f", "Bot Token override", s.bot_token_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditBotToken(move c) }
                 }
-                draw_settings_row(mut v, "dd", "Persistent Data Directory (never wiped on shutdown)", s.dark_mode) { mut v =>
-                    ui.kit.field(mut v, "dd_f", "Data Dir", s.data_dir_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditDataDir(move c) }
-                }
-                draw_settings_row(mut v, "td", "Temporary Directory (cleaned on shutdown)", s.dark_mode) { mut v =>
-                    ui.kit.field(mut v, "td_f", "Temp Dir", s.temp_dir_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditTempDir(move c) }
-                }
                 if s.verified_bot is .Some(b) {
                     let ch = s.verified_channel ?? "—"
                     v.text("ver", "Verified Bot: $b · Channel: $ch", muted)
+                }
+
+                v.col("storage_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                    v.row("st_top", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        v.text("st_title", "Storage & Cache", card_title)
+                        v.space()
+                        ui.kit.badge(mut v, "cache_b", "Cache: ${format_bytes(s.cache_size_bytes)}", .Neutral, if s.dark_mode { .Dark } else { .Light })
+                    }
+                    v.text("st_note", "Stream buffers and preview images live in ~/.cache/tgcloud by default.", muted)
+                    v.row("st_btns", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "clr_cache", "Clear Cache", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .ClearCacheNow)
+                        ui.kit.button(mut v, "open_data", "Open Data Folder", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .OpenDataFolder)
+                    }
+                }
+
+                v.row("adv_toggle_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    ui.kit.button(
+                        mut v,
+                        "adv_toggle",
+                        if s.advanced_settings_open { "Advanced ▾" } else { "Advanced ▸" },
+                        ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                        if s.dark_mode { .Dark } else { .Light },
+                        .ToggleAdvancedSettings,
+                    )
+                    v.text("adv_hint", "Port, custom folders, server binary", muted)
+                }
+
+                if s.advanced_settings_open {
+                    v.col("adv_box", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                        v.text("bin_info", "Binary: ${s.binary_status}", muted)
+                        draw_settings_row(mut v, "port", "Local Loopback Port (0 = auto)", s.dark_mode) { mut v =>
+                            ui.kit.field(mut v, "port_f", "Port", s.port_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditPort(move c) }
+                        }
+                        draw_settings_row(mut v, "dd", "Persistent Data Folder (never cleared)", s.dark_mode) { mut v =>
+                            v.row("dd_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                                v.col("dd_inp", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                    ui.kit.field(mut v, "dd_f", "Data folder", s.data_dir_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditDataDir(move c) }
+                                }
+                                ui.kit.button(mut v, "dd_browse", "Browse…", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .BrowseDataDir)
+                            }
+                        }
+                        draw_settings_row(mut v, "td", "Cache / Temp Folder (dedicated subfolder)", s.dark_mode) { mut v =>
+                            v.row("td_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                                v.col("td_inp", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                    ui.kit.field(mut v, "td_f", "Cache folder", s.temp_dir_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditTempDir(move c) }
+                                }
+                                ui.kit.button(mut v, "td_browse", "Browse…", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .BrowseTempDir)
+                            }
+                        }
+                        v.row("adv_reset_row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                            v.space()
+                            ui.kit.button(mut v, "reset_storage", "Reset Defaults", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ResetStorageDefaults)
+                        }
+                    }
                 }
                 v.text("note", "Saved privately (0600) to ~/.config/tgcloud/config.toml.", muted)
             }
@@ -1806,15 +2590,18 @@ priv fn draw_preview_drawer(s: GuiState, mut v: ui.View<GuiMsg>) {
         }
         v.text("note", s.preview_note, muted)
         v.row("actions", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-            if is_media && s.preview_local_exists {
-                ui.kit.button(mut v, "play_loc", "Play Locally (mpv)", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .PlayLocalFile)
+            if !s.preview_local_exists && s.preview_file_id is .Some(_) {
+                ui.kit.button(mut v, "restore_orig", if s.busy { "Working..." } else { "Restore" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestRestoreOriginal)
             }
-            if is_media && s.preview_file_id is .Some(_) {
-                let kind: ui.kit.ButtonKind = if s.preview_local_exists { .Secondary } else { .Primary }
-                ui.kit.button(mut v, "stream_tg", if s.busy { "Starting..." } else { "Stream from Telegram" }, ui.kit.ButtonStyle { kind, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestStreamTelegram)
+            if s.preview_file_id is .Some(_) {
+                let rkind: ui.kit.ButtonKind = if s.preview_local_exists { .Primary } else { .Secondary }
+                ui.kit.button(mut v, "restore_to", "Restore to…", ui.kit.ButtonStyle { kind: rkind, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestRestoreToFolder)
+            }
+            if is_media && !s.preview_local_exists && s.preview_file_id is .Some(_) {
+                ui.kit.button(mut v, "stream_tg", if s.busy { "Starting..." } else { "Stream" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestStreamTelegram)
             }
             if (s.preview_category is .Image) && !s.preview_local_exists && s.preview_file_id is .Some(_) {
-                ui.kit.button(mut v, "load_img", "Load Cloud Image", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .LoadCloudPreview)
+                ui.kit.button(mut v, "load_img", "Load Image", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .LoadCloudPreview)
             }
             v.space()
             if s.active_stream_url is .Some(_) {
@@ -1842,10 +2629,17 @@ pub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
                     draw_status_strip(s, mut v)
                     draw_breadcrumb_row(s, mut v)
                     draw_toolbar(s, mut v)
+                    draw_vault_category_strip(s, mut v)
                     draw_browser_viewport(s, mut v)
                     draw_selection_bar(s, mut v)
                     v.row("footer", ui.Box { w: .Fill, align: .Center }) { mut v =>
-                        v.text("cnt", "${s.entries.len()} items", foot_st)
+                        let shown = std.num.min<u64>(s.entries.len(), s.visible_limit)
+                        let foot_cnt = if shown < s.entries.len() {
+                            "Showing $shown of ${s.entries.len()} items"
+                        } else {
+                            "${s.entries.len()} items"
+                        }
+                        v.text("cnt", foot_cnt, foot_st)
                         v.space()
                         v.text("spec", "Bot API 10.5 · TDLib Range Stream · Loopback 127.0.0.1", foot_st)
                     }
@@ -1853,6 +2647,7 @@ pub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
             }
         }
         draw_transfers_drawer(s, mut v)
+        draw_autobackup_drawer(s, mut v)
         draw_settings_drawer(s, mut v)
         draw_preview_drawer(s, mut v)
     }
@@ -1891,6 +2686,7 @@ pub fn run_desktop_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Proces
         clean = false
         r.sh.clear()
         r.sh.window(ui.app.MAIN, "TGCloud", 1160.0, 740.0)
+        r.sh.every("daemon_poll", std.time.millis(3000), .PollDaemonStatus)
         r.reconcile_windows()
         if !opened {
             if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
@@ -2060,6 +2856,7 @@ pub fn capture_demo_screenshot(out_path: str, dark_mode: bool, grid_mode: bool) 
     while frames < 3 {
         r.sh.clear()
         r.sh.window(ui.app.MAIN, "TGCloud", 1160.0, 740.0)
+        r.sh.every("daemon_poll", std.time.millis(3000), .PollDaemonStatus)
         r.reconcile_windows()
         if !r.is_open(ui.app.MAIN) {
             return 2u8

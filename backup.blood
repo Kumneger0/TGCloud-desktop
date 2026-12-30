@@ -138,18 +138,23 @@ pub fn run_pending_uploads_on_endpoint(
     report
 }
 
-/// Helper running a backup batch after the server is already started.
-/// Separated from `run_backup_batch` so shutdown always runs cleanly regardless
-/// of which error type fails.
-priv fn execute_batch_with_manager(
+/// Processes all currently due jobs against an already-started `LocalBotApiManager`
+/// without stopping the server afterward (allowing callers such as the Auto-Backup
+/// daemon to keep the server warm across bursts and stop it after an idle window).
+/// Verifies bot token and channel permissions only when `!session_verified`.
+pub fn run_due_uploads_on_running_manager(
     mut manager: LocalBotApiManager,
     mut store: BackupStore,
     config: AppConfig,
     endpoint: LocalEndpoint,
-    seed: u64,
+    mut session_verified: bool,
+    seed: u64 = 1,
 ) -> BatchReport needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } fails { ManagerError, BotApiError, StateError } {
-    let bot = get_me(endpoint, config.bot_token, 15_000)?
-    let _ = verify_channel(endpoint, config.bot_token, bot.id, config.channel_id, 15_000)?
+    if !session_verified {
+        let bot = get_me(endpoint, config.bot_token, 15_000)?
+        let _ = verify_channel(endpoint, config.bot_token, bot.id, config.channel_id, 15_000)?
+        session_verified = true
+    }
     let policy = RetryPolicy {
         max_retries: config.max_retries
         request_timeout_ms: config.request_timeout_ms
@@ -161,7 +166,13 @@ priv fn execute_batch_with_manager(
     for i in 0..due_ids.len() {
         let job_id = due_ids[i].clone()
         let job = store.job_by_id(job_id)?
+        let was_running = manager.is_running()
         let active_ep = manager.restart_if_needed()?
+        if !was_running {
+            let bot = get_me(active_ep, config.bot_token, 15_000)?
+            let _ = verify_channel(active_ep, config.bot_token, bot.id, config.channel_id, 15_000)?
+            session_verified = true
+        }
 
         let current_fp = fingerprint_file(job.source_path) catch {
             BotApiError.FileNotFound { path } => {
@@ -226,6 +237,9 @@ priv fn execute_batch_with_manager(
                     if err is .ConnectionFailed { .. } | .ServerExited { .. } {
                         if !manager.is_running() {
                             active_ep = manager.restart_if_needed()?
+                            let bot = get_me(active_ep, config.bot_token, 15_000)?
+                            let _ = verify_channel(active_ep, config.bot_token, bot.id, config.channel_id, 15_000)?
+                            session_verified = true
                         }
                     }
                     let step_now = std.sys.Clock.now()
@@ -249,6 +263,20 @@ priv fn execute_batch_with_manager(
         }
     }
     report
+}
+
+/// Helper running a backup batch after the server is already started.
+/// Separated from `run_backup_batch` so shutdown always runs cleanly regardless
+/// of which error type fails.
+priv fn execute_batch_with_manager(
+    mut manager: LocalBotApiManager,
+    mut store: BackupStore,
+    config: AppConfig,
+    endpoint: LocalEndpoint,
+    seed: u64,
+) -> BatchReport needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } fails { ManagerError, BotApiError, StateError } {
+    let verified = false
+    run_due_uploads_on_running_manager(mut manager, mut store, config, endpoint, mut verified, seed)?
 }
 
 /// Runs a complete backup batch with managed Local Bot API server startup,

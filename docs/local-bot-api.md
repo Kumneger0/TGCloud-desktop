@@ -79,7 +79,7 @@ Defaults:
 - `TGCLOUD_BIND_HOST`: `127.0.0.1` (any other host is rejected by `ServerConfig.validate` and `LocalEndpoint.parse_local`).
 - `TGCLOUD_PORT`: `0` (allocates an unused loopback port via `std.sys.Net.listen`).
 - `TGCLOUD_DATA_DIR`: `$XDG_DATA_HOME/tgcloud` or `~/.local/share/tgcloud` (persistent `--dir`; preserved across restarts and shutdowns).
-- `TGCLOUD_TEMP_DIR`: `$XDG_RUNTIME_DIR/tgcloud-bot-api` or `$TMPDIR/tgcloud-bot-api` (ephemeral `--temp-dir`; cleaned on startup/shutdown; validated distinct from `data_dir`).
+- `TGCLOUD_TEMP_DIR`: `$XDG_CACHE_HOME/tgcloud` or `~/.cache/tgcloud` (disk-backed ephemeral cache for uploads, previews, and TDLib streaming; cleaned on shutdown/clear; validated distinct from `data_dir` and never a system root).
 - `TGCLOUD_STATE_FILE`: `<data_dir>/backup-jobs.json`.
 
 ## Process Lifecycle & Security

@@ -51,3 +51,28 @@ test "infer_mime_type and format_stream_headers emit valid HTTP responses" {
     assert hdr.contains("Content-Range: bytes 0-511/2048\r\n")
     assert hdr.contains("Content-Length: 512\r\n")
 }
+
+test "resolve_restore_destination avoids overwriting existing files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-restore-dest-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let dir = td.path()
+        let first = resolve_restore_destination(dir, "report.pdf")
+        assert first == std.path.join(dir, "report.pdf")
+
+        std.sys.Fs.write(first, std.bytes.of_str("orig"))?
+        let second = resolve_restore_destination(dir, "report.pdf")
+        assert second == std.path.join(dir, "report (restored).pdf")
+
+        std.sys.Fs.write(second, std.bytes.of_str("r1"))?
+        let third = resolve_restore_destination(dir, "report.pdf")
+        assert third == std.path.join(dir, "report (restored 2).pdf")
+
+        let no_ext_1 = resolve_restore_destination(dir, "README")
+        assert no_ext_1 == std.path.join(dir, "README")
+        std.sys.Fs.write(no_ext_1, std.bytes.of_str("x"))?
+        let no_ext_2 = resolve_restore_destination(dir, "README")
+        assert no_ext_2 == std.path.join(dir, "README (restored)")
+    }
+}

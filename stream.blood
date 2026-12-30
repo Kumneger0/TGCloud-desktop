@@ -607,3 +607,116 @@ pub fn run_fetch_preview_helper(
     }
     .Ok(dest_path.clone())
 }
+
+priv fn split_stem_ext(file_name: str) -> (str, str) {
+    let ext = std.path.extension(file_name) catch {
+        NotFound => return (file_name.clone(), "")
+    }
+    let suffix_len = ext.len() + 1
+    if file_name.len() <= suffix_len {
+        return (file_name.clone(), "")
+    }
+    let stem: str = file_name[0..(file_name.len() - suffix_len)].clone()
+    (stem, ext)
+}
+
+/// Computes a non-overwriting destination path inside `target_dir`.
+/// Appends ` (restored)`, ` (restored 2)`, ... when a file already exists.
+pub fn resolve_restore_destination(target_dir: str, file_name: str) -> str needs { std.sys.Fs } {
+    let direct = std.path.join(target_dir, file_name)
+    let exists = (try std.sys.Fs.exists(direct)).ok() ?? false
+    if !exists {
+        return direct
+    }
+    let (stem, ext) = split_stem_ext(file_name)
+    for n in 1..100 {
+        let candidate_name = if n == 1 {
+            if ext.is_empty() { "$stem (restored)" } else { "$stem (restored).$ext" }
+        } else {
+            if ext.is_empty() { "$stem (restored $n)" } else { "$stem (restored $n).$ext" }
+        }
+        let candidate = std.path.join(target_dir, candidate_name)
+        let taken = (try std.sys.Fs.exists(candidate)).ok() ?? false
+        if !taken {
+            return candidate
+        }
+    }
+    direct
+}
+
+/// Restores a backed-up Telegram Vault file to `dest_path`, verifying SHA-256
+/// against `expected_sha256` before atomically renaming into place.
+pub fn restore_telegram_file(
+    cfg: AppConfig,
+    remote_file_id: str,
+    dest_path: str,
+    expected_sha256: str,
+) -> str needs { TdJson, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { TdError } {
+    if parent_dir_of(dest_path) is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind, .. } => fail TdError.Io {
+                message: "failed to create restore directory '$parent': $kind"
+            }
+        }
+    }
+    let tmp_path = "$dest_path.tgcloud-restore-${std.sys.Process.pid()}.tmp"
+    let _ = fetch_telegram_file_to_path(cfg, remote_file_id, tmp_path)?
+    if !expected_sha256.trim().is_empty() {
+        let fp = fingerprint_file(tmp_path) catch {
+            err => {
+                let _ = try std.sys.Fs.remove_tree(tmp_path)
+                fail TdError.Io { message: "failed to verify restored file: $err" }
+            }
+        }
+        if fp.sha256_hex != expected_sha256.trim() {
+            let _ = try std.sys.Fs.remove_tree(tmp_path)
+            fail TdError.Io { message: "SHA-256 verification failed after download" }
+        }
+    }
+    std.sys.Fs.rename(tmp_path, dest_path) catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try std.sys.Fs.remove_tree(tmp_path)
+            fail TdError.Io { message: "failed to finalize restored file '$dest_path': $kind" }
+        }
+    }
+    dest_path.clone()
+}
+
+/// Runs `<self_exe> restore-file` with env-only credentials and SHA-256 checking.
+pub fn run_restore_helper(
+    cfg: AppConfig,
+    remote_file_id: str,
+    dest_path: str,
+    expected_sha256: str,
+) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    let self_exe = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to locate tgcloud executable: $kind")
+    }
+    let env_entries = build_tgcloud_child_env(cfg)
+    let args: Vec<str> = [
+        "restore-file",
+        "--file-id", remote_file_id.clone(),
+        "--out", dest_path.clone(),
+        "--sha256", expected_sha256.clone(),
+    ]
+    let cmd = std.sys.Command {
+        program: self_exe
+        args: move args
+        cwd: ""
+        env: .Some(move env_entries)
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 300_000_000_000
+        raw_win_args: .None
+    }
+    let secrets: Vec<str> = [cfg.server.api_hash.expose().to_owned(), cfg.bot_token.expose().to_owned()]
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            return .Err(redact_secrets(output.stderr.trim(), secrets.view_of()))
+        }
+        std.sys.IoError { kind, .. } => {
+            return .Err("failed to run restore helper: $kind")
+        }
+    }
+    .Ok(dest_path.clone())
+}

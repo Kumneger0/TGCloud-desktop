@@ -11,7 +11,11 @@ priv fn print_usage() needs { std.sys.Stdio } {
           tgcloud verify              Start Local Bot API server, verify bot token & channel, stop
           tgcloud backup <file>...    Enqueue files and upload them via the Local Bot API server
           tgcloud jobs                List persisted backup jobs and Telegram message IDs
+          tgcloud restore <job_id> [--to <dir>]
+                                      Restore a backed-up file (SHA-256 verified)
           tgcloud stream <job_id>     Stream a backed-up video/audio from Telegram into mpv
+          tgcloud watch [run|status|add|remove|list|enable|disable|install-service|uninstall-service]
+                                      Auto-backup watched files and folders on change
           tgcloud --help              Show this help text
 
         Configuration (environment variables, optional .env or config.toml):
@@ -24,6 +28,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
           TGCLOUD_PORT                Local loopback port (default: 0, auto-allocated)
           TGCLOUD_BOT_API_BIN         Optional override path to telegram-bot-api binary
           TGCLOUD_STATE_FILE          Optional override path to backup-jobs.json
+          TGCLOUD_WATCH_CONFIG        Optional override path to auto-backup.json
 
         The Local Bot API server binds strictly to 127.0.0.1 and never falls back to api.telegram.org.
         """
@@ -308,6 +313,86 @@ priv fn cmd_fetch_preview(args: [str]) -> u8 needs { TdJson, std.sys.Fs, std.sys
     0
 }
 
+priv fn cmd_restore_file(args: [str]) -> u8 needs { TdJson, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let file_id = parse_flag_value(args, "--file-id") ?? ""
+    let out_path = parse_flag_value(args, "--out") ?? ""
+    let sha = parse_flag_value(args, "--sha256") ?? ""
+    if file_id.is_empty() || out_path.is_empty() {
+        std.sys.Stdio.eprintln("restore-file requires --file-id <id> --out <path> [--sha256 <hex>]")
+        return 2
+    }
+    let cfg = load_app_config(.Some("config.toml"), .Some(".env")) catch {
+        err => {
+            std.sys.Stdio.eprintln("configuration error: $err")
+            return 1
+        }
+    }
+    let saved = restore_telegram_file(cfg, file_id, out_path, sha) catch {
+        err => {
+            std.sys.Stdio.eprintln("$err")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("$saved\n") ?? ()
+    0
+}
+
+priv fn cmd_restore(args: [str]) -> u8 needs { TdJson, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    if args.len == 0 {
+        std.sys.Stdio.eprintln("restore requires <job_id> [--to <dir_or_path>]")
+        return 2
+    }
+    let job_id = args[0]
+    let to_opt = parse_flag_value(args[1..], "--to")
+    let cfg = load_app_config(.Some("config.toml"), .Some(".env")) catch {
+        err => {
+            std.sys.Stdio.eprintln("configuration error: $err")
+            return 1
+        }
+    }
+    let store = BackupStore.open(cfg.state_file) catch {
+        err => {
+            std.sys.Stdio.eprintln("failed to open job store: $err")
+            return 1
+        }
+    }
+    let job = store.job_by_id(job_id) catch {
+        err => {
+            std.sys.Stdio.eprintln("job lookup failed: $err")
+            return 1
+        }
+    }
+    let .Some(remote_id) = job.telegram_file_id else {
+        std.sys.Stdio.eprintln("job '$job_id' has no Telegram file_id (upload incomplete)")
+        return 1
+    }
+    let dest = match to_opt {
+        .Some(target) => {
+            let st_opt = (try std.sys.Fs.stat(target)).ok()
+            if (st_opt is .Some(st) && st.kind is .Dir) || target.ends_with("/") {
+                resolve_restore_destination(target, job.file_name)
+            } else {
+                target
+            }
+        }
+        .None => {
+            if parent_dir_of(job.source_path) is .Some(parent) {
+                resolve_restore_destination(parent, job.file_name)
+            } else {
+                job.source_path.clone()
+            }
+        }
+    }
+    let saved = restore_telegram_file(cfg, remote_id, dest, job.sha256_hex) catch {
+        err => {
+            std.sys.Stdio.eprintln("restore failed: $err")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("restored $job_id -> $saved (sha256 verified)\n") ?? ()
+    0
+}
+
 priv fn cmd_stream(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     if args.len == 0 {
         std.sys.Stdio.eprintln("stream requires <job_id>")
@@ -365,6 +450,174 @@ priv fn cmd_stream(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
     0
 }
 
+priv fn watch_dirs_for_validation() -> (str, str) needs { std.sys.Fs, std.sys.Env } {
+    if (try load_app_config(.Some("config.toml"), .Some(".env"))).ok() is .Some(cfg) {
+        return (cfg.server.data_dir, cfg.server.temp_dir)
+    }
+    let data_dir = std.sys.Env.var_non_empty("TGCLOUD_DATA_DIR") ?? default_data_root()
+    let temp_dir = std.sys.Env.var_non_empty("TGCLOUD_TEMP_DIR") ?? default_temp_root()
+    (data_dir, temp_dir)
+}
+
+priv fn service_state_label(st: ServiceState) -> str {
+    match st {
+        .Active => "active"
+        .Inactive => "inactive"
+        .NotInstalled => "not installed"
+        .Unavailable => "systemctl unavailable"
+    }
+}
+
+priv fn cmd_watch(args: [str]) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Signals, http.Client, std.Log } {
+    let sub = if args.len == 0 { "run" } else { args[0] }
+    let watch_cfg_path = default_watch_config_path()
+    match sub {
+        "run" => run_watch_daemon()
+        "status" => {
+            let cfg = load_auto_backup_config(watch_cfg_path)
+            let (data_dir, _) = watch_dirs_for_validation()
+            let st = read_watch_daemon_status(data_dir)
+            let svc = query_systemd_service_state()
+            std.sys.Stdio.write_out("config: $watch_cfg_path\n") ?? ()
+            std.sys.Stdio.write_out("enabled: ${cfg.enabled} (debounce=${cfg.debounce_ms}ms idle_shutdown=${cfg.idle_shutdown_ms}ms)\n") ?? ()
+            std.sys.Stdio.write_out("service: ${service_state_label(svc)}\n") ?? ()
+            std.sys.Stdio.write_out("daemon: ${st.state} (pid=${st.pid} server_running=${st.server_running} pending=${st.pending_changes} uploaded=${st.uploaded_count})\n") ?? ()
+            if st.last_error is .Some(err) {
+                std.sys.Stdio.write_out("last_error: $err\n") ?? ()
+            }
+            std.sys.Stdio.write_out("targets (${cfg.targets.len()}):\n") ?? ()
+            for t in cfg.targets {
+                let tag = if t.enabled { "[on]" } else { "[paused]" }
+                std.sys.Stdio.write_out("  $tag ${t.path}\n") ?? ()
+            }
+            0
+        }
+        "list" => {
+            let cfg = load_auto_backup_config(watch_cfg_path)
+            if cfg.targets.len() == 0 {
+                std.sys.Stdio.write_out("no watched paths configured\n") ?? ()
+                return 0
+            }
+            for t in cfg.targets {
+                let tag = if t.enabled { "[on]" } else { "[paused]" }
+                std.sys.Stdio.write_out("$tag ${t.path}\n") ?? ()
+            }
+            0
+        }
+        "add" => {
+            if args.len < 2 {
+                std.sys.Stdio.eprintln("watch add requires at least one file or directory path")
+                return 2
+            }
+            let cfg = load_auto_backup_config(watch_cfg_path)
+            let (data_dir, temp_dir) = watch_dirs_for_validation()
+            for p in args[1..] {
+                match add_watch_target(mut cfg, p, data_dir, temp_dir) {
+                    .Ok(true) => std.sys.Stdio.write_out("added: $p\n") ?? ()
+                    .Ok(false) => std.sys.Stdio.write_out("already watched: $p\n") ?? ()
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("watch add failed for '$p': $err")
+                        return 1
+                    }
+                }
+            }
+            match save_auto_backup_config(watch_cfg_path, cfg) {
+                .Ok(()) => 0
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("$err")
+                    1
+                }
+            }
+        }
+        "remove" => {
+            if args.len < 2 {
+                std.sys.Stdio.eprintln("watch remove requires a path")
+                return 2
+            }
+            let cfg = load_auto_backup_config(watch_cfg_path)
+            let target = args[1]
+            let removed = remove_watch_target(mut cfg, target)
+            if !removed {
+                let resolved = (try std.sys.Fs.resolve(target)).ok()
+                if resolved is .Some(rp) {
+                    removed = remove_watch_target(mut cfg, rp)
+                }
+            }
+            if !removed {
+                std.sys.Stdio.eprintln("path is not in watch list: $target")
+                return 1
+            }
+            match save_auto_backup_config(watch_cfg_path, cfg) {
+                .Ok(()) => {
+                    std.sys.Stdio.write_out("removed: $target\n") ?? ()
+                    0
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("$err")
+                    1
+                }
+            }
+        }
+        "enable" => {
+            let cfg = load_auto_backup_config(watch_cfg_path)
+            cfg.enabled = true
+            match save_auto_backup_config(watch_cfg_path, cfg) {
+                .Ok(()) => {
+                    std.sys.Stdio.write_out("auto-backup enabled\n") ?? ()
+                    0
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("$err")
+                    1
+                }
+            }
+        }
+        "disable" => {
+            let cfg = load_auto_backup_config(watch_cfg_path)
+            cfg.enabled = false
+            match save_auto_backup_config(watch_cfg_path, cfg) {
+                .Ok(()) => {
+                    std.sys.Stdio.write_out("auto-backup disabled\n") ?? ()
+                    0
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("$err")
+                    1
+                }
+            }
+        }
+        "install-service" => {
+            match install_systemd_user_service() {
+                .Ok(unit_path) => {
+                    std.sys.Stdio.write_out("installed and started $unit_path\n") ?? ()
+                    0
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("$err")
+                    1
+                }
+            }
+        }
+        "uninstall-service" => {
+            match uninstall_systemd_user_service() {
+                .Ok(()) => {
+                    std.sys.Stdio.write_out("uninstalled tgcloud-watch.service\n") ?? ()
+                    0
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("$err")
+                    1
+                }
+            }
+        }
+        other => {
+            std.sys.Stdio.eprintln("unknown watch subcommand '$other'")
+            std.sys.Stdio.eprintln("usage: tgcloud watch [run|status|add|remove|list|enable|disable|install-service|uninstall-service]")
+            2
+        }
+    }
+}
+
 /// TGCloud entry point: launches the native Linux desktop GUI with no args (or `gui`),
 /// or dispatches CLI subcommands.
 pub fn main() -> u8 {
@@ -411,7 +664,12 @@ pub fn main() -> u8 {
             "backup" => cmd_backup(args.view_of()[1..])
             "stream-serve" => cmd_stream_serve(args.view_of()[1..])
             "fetch-preview" => cmd_fetch_preview(args.view_of()[1..])
+            "restore-file" => cmd_restore_file(args.view_of()[1..])
+            "restore" => cmd_restore(args.view_of()[1..])
             "stream" => cmd_stream(args.view_of()[1..])
+            "watch" => provide { std.os.Libc } {
+                cmd_watch(args.view_of()[1..])
+            }
             other => {
                 std.sys.Stdio.eprintln("unknown command '$other'")
                 print_usage()

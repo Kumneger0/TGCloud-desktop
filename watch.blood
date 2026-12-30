@@ -1,0 +1,1223 @@
+namespace tgcloud
+
+priv const WATCH_LOCK_FILE_NAME: str = "tgcloud-watch.lock"
+priv const WATCH_STATUS_FILE_NAME: str = "watch-status.json"
+priv const SYSTEMD_UNIT_NAME: str = "tgcloud-watch.service"
+
+/// One user-selected file or folder monitored by TGCloud Auto-Backup.
+@derive(Eq, Show, std.Json)
+pub struct WatchTarget {
+    pub path: str
+    pub enabled: bool = true
+}
+
+/// Persistent configuration for TGCloud Auto-Backup (`auto-backup.json`).
+@derive(Eq, Show, std.Json)
+pub struct AutoBackupConfig {
+    pub schema_version: u64 = 1
+    pub enabled: bool = false
+    pub debounce_ms: u64 = 3_000
+    pub idle_shutdown_ms: u64 = 60_000
+    pub respect_gitignore: bool = true
+    pub ignore_patterns: Vec<str>
+    pub targets: Vec<WatchTarget>
+}
+
+/// Live status snapshot written by the Auto-Backup daemon into `data_dir/watch-status.json`.
+@derive(Eq, Show, std.Json)
+pub struct WatchDaemonStatus {
+    pub pid: u64 = 0
+    pub state: str = "stopped"
+    pub server_running: bool = false
+    pub watched_targets: u64 = 0
+    pub pending_changes: u64 = 0
+    pub uploaded_count: u64 = 0
+    pub last_sync_ns: i64 = 0
+    pub last_event_path: Option<str> = .None
+    pub last_error: Option<str> = .None
+    pub updated_at_ns: i64 = 0
+}
+
+/// Detected state of the user's `tgcloud-watch.service` systemd unit.
+@derive(Copy, Eq, Show)
+pub enum ServiceState {
+    Active
+    Inactive
+    NotInstalled
+    Unavailable
+}
+
+/// Default ignore rules matching noisy caches, VCS metadata, and partial/temp downloads.
+pub fn default_watch_ignores() -> Vec<str> {
+    [
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".cache",
+        "target",
+        ".DS_Store",
+        "*.tmp",
+        "*.temp",
+        "*.part",
+        "*.crdownload",
+        "*.download",
+        "*.swp",
+        "*.swo",
+        "*~",
+        ".~lock.*",
+        "*.lock",
+    ]
+}
+
+/// Returns a fresh default `AutoBackupConfig` (disabled until the user adds paths/enables).
+pub fn default_auto_backup_config() -> AutoBackupConfig {
+    AutoBackupConfig {
+        schema_version: 1
+        enabled: false
+        debounce_ms: 3_000
+        idle_shutdown_ms: 60_000
+        respect_gitignore: true
+        ignore_patterns: default_watch_ignores()
+        targets: []
+    }
+}
+
+/// Resolves the Auto-Backup JSON config path (`TGCLOUD_WATCH_CONFIG`, then XDG config).
+pub fn default_watch_config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("TGCLOUD_WATCH_CONFIG") is .Some(override_path) {
+        return override_path
+    }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "tgcloud/auto-backup.json")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return std.path.join(home, ".config/tgcloud/auto-backup.json")
+    }
+    ".tgcloud/auto-backup.json"
+}
+
+/// Path to the daemon's live status file inside `data_dir`.
+pub fn watch_status_path(data_dir: str) -> str {
+    std.path.join(data_dir, WATCH_STATUS_FILE_NAME)
+}
+
+/// Loads `AutoBackupConfig` from `path`, returning defaults if missing or corrupt.
+pub fn load_auto_backup_config(path: str) -> AutoBackupConfig needs { std.sys.Fs } {
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !exists {
+        return default_auto_backup_config()
+    }
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    if text.trim().is_empty() {
+        return default_auto_backup_config()
+    }
+    let cfg = std.json.decode<AutoBackupConfig>(text) catch {
+        std.json.Bad { .. } => return default_auto_backup_config()
+    }
+    if cfg.debounce_ms == 0 {
+        cfg.debounce_ms = 3_000
+    }
+    if cfg.idle_shutdown_ms == 0 {
+        cfg.idle_shutdown_ms = 60_000
+    }
+    if cfg.ignore_patterns.len() == 0 {
+        cfg.ignore_patterns = default_watch_ignores()
+    }
+    cfg
+}
+
+/// Saves `AutoBackupConfig` atomically to `path`.
+pub fn save_auto_backup_config(path: str, cfg: AutoBackupConfig) -> Result<(), str> needs { std.sys.Fs } {
+    let parent_opt: Option<str> = (try std.path.parent(path)).ok()
+    if parent_opt is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind, path: err_path } => {
+                return .Err("failed to create config directory '$err_path': $kind")
+            }
+        }
+    }
+    let encoded = std.json.encode_pretty(cfg)
+    std.sys.Fs.write(path, std.bytes.of_str(encoded)) catch {
+        std.sys.IoError { kind, path: err_path } => {
+            return .Err("failed to write auto-backup config '$err_path': $kind")
+        }
+    }
+    .Ok(())
+}
+
+/// Returns `true` when `path` equals `dir` or is nested strictly inside `dir`.
+pub fn is_path_inside(path: str, dir: str) -> bool {
+    let tdir = dir.trim()
+    let tpath = path.trim()
+    if tdir.is_empty() || tpath.is_empty() {
+        return false
+    }
+    let norm_dir = std.path.normalize(tdir)
+    let norm_path = std.path.normalize(tpath)
+    if norm_dir == "/" {
+        return std.text.starts_with(norm_path, "/")
+    }
+    norm_path == norm_dir || std.text.starts_with(norm_path, "$norm_dir/")
+}
+
+priv fn is_system_watch_root(norm: str) -> bool {
+    match norm {
+        "" | "/" | "/proc" | "/sys" | "/dev" | "/etc" | "/usr" | "/var" | "/tmp" | "/run" => true
+        _ => false
+    }
+}
+
+/// Validates and canonicalizes a candidate watch target (file or directory).
+/// Rejects missing paths, symlinks-to-special-files, system roots, and paths inside `data_dir` or `temp_dir`.
+pub fn validate_watch_target_path(
+    raw_path: str,
+    data_dir: str,
+    temp_dir: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let trimmed = raw_path.trim()
+    if trimmed.is_empty() {
+        return .Err("watch path must not be empty")
+    }
+    let resolved = std.sys.Fs.resolve(trimmed) catch {
+        std.sys.IoError { kind, path: err_path } => {
+            return .Err("cannot resolve '$err_path': $kind")
+        }
+    }
+    let norm = std.path.normalize(resolved)
+    if is_system_watch_root(norm) {
+        return .Err("refusing to watch system root '$norm'")
+    }
+    if !data_dir.trim().is_empty() && is_path_inside(norm, data_dir) {
+        return .Err("cannot watch TGCloud's own data directory '$norm'")
+    }
+    if !temp_dir.trim().is_empty() && is_path_inside(norm, temp_dir) {
+        return .Err("cannot watch TGCloud's own cache directory '$norm'")
+    }
+    let st = std.sys.Fs.stat(norm) catch {
+        std.sys.IoError { kind, path: err_path } => {
+            return .Err("cannot stat '$err_path': $kind")
+        }
+    }
+    if !(st.kind is .File) && !(st.kind is .Dir) {
+        return .Err("watch target '$norm' must be a regular file or directory")
+    }
+    .Ok(norm)
+}
+
+/// Returns `true` if `path` is already present in `cfg.targets`.
+pub fn is_path_watched(cfg: AutoBackupConfig, path: str) -> bool {
+    let norm = std.path.normalize(path.trim())
+    for t in cfg.targets {
+        if std.path.normalize(t.path) == norm {
+            return true
+        }
+    }
+    false
+}
+
+/// Adds a validated target path to `cfg.targets` (returns `true` if added, `false` if already present).
+pub fn add_watch_target(
+    mut cfg: AutoBackupConfig,
+    raw_path: str,
+    data_dir: str,
+    temp_dir: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let valid = match validate_watch_target_path(raw_path, data_dir, temp_dir) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if is_path_watched(cfg, valid) {
+        return .Ok(false)
+    }
+    cfg.targets.push(WatchTarget { path: valid, enabled: true })
+    .Ok(true)
+}
+
+/// Removes a target matching `path` from `cfg.targets`. Returns `true` if removed.
+pub fn remove_watch_target(mut cfg: AutoBackupConfig, path: str) -> bool {
+    let norm = std.path.normalize(path.trim())
+    let kept: Vec<WatchTarget> = []
+    let removed = false
+    for t in cfg.targets {
+        if std.path.normalize(t.path) == norm {
+            removed = true
+        } else {
+            kept.push(t.clone())
+        }
+    }
+    cfg.targets = move kept
+    removed
+}
+
+/// Toggles the `enabled` flag on the matching target. Returns the new state if found.
+pub fn toggle_watch_target(mut cfg: AutoBackupConfig, path: str) -> Option<bool> {
+    let norm = std.path.normalize(path.trim())
+    for t in mut cfg.targets {
+        if std.path.normalize(t.path) == norm {
+            t.enabled = !t.enabled
+            return .Some(t.enabled)
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `file_path` falls under the given watch target.
+pub fn matches_watch_target(file_path: str, target_path: str, target_is_dir: bool) -> bool {
+    let norm_file = std.path.normalize(file_path)
+    let norm_target = std.path.normalize(target_path)
+    if target_is_dir {
+        norm_file != norm_target && is_path_inside(norm_file, norm_target)
+    } else {
+        norm_file == norm_target
+    }
+}
+
+priv fn match_simple_glob(text: str, pattern: str) -> bool {
+    let star_opt: Option<u64> = (try pattern.find("*")).ok()
+    let .Some(star) = star_opt else {
+        return text == pattern
+    }
+    let prefix = pattern[0..star]
+    let suffix = pattern[(star + 1)..]
+    if text.len() < prefix.len() + suffix.len() {
+        return false
+    }
+    let pre_ok = prefix.is_empty() || std.text.starts_with(text, prefix)
+    let suf_ok = suffix.is_empty() || text.ends_with(suffix)
+    pre_ok && suf_ok
+}
+
+/// Checks every path segment and the basename against exact names and simple `*` globs.
+pub fn is_ignored_watch_path(path: str, patterns: [str]) -> bool {
+    let raw: [u8] = path
+    let pos: u64 = 0
+    let segments: Vec<str> = []
+    while pos < raw.len {
+        while pos < raw.len && raw[pos] == 47u8 {
+            pos += 1
+        }
+        if pos >= raw.len { break }
+        let start = pos
+        while pos < raw.len && raw[pos] != 47u8 {
+            pos += 1
+        }
+        let seg = std.text.from_utf8_lossy(raw[start..pos])
+        if !seg.is_empty() {
+            segments.push(seg)
+        }
+    }
+    if segments.len() == 0 {
+        return false
+    }
+    let base = segments[segments.len() - 1]
+    for pat in patterns {
+        let p = pat.trim()
+        if p.is_empty() { continue }
+        for seg in segments {
+            if match_simple_glob(seg, p) {
+                return true
+            }
+        }
+        if match_simple_glob(base, p) {
+            return true
+        }
+    }
+    false
+}
+
+/// Pending file modification waiting for its quiet/debounce window before upload.
+@derive(Eq, Show)
+pub struct DirtyEntry {
+    pub path: str
+    pub last_event_ns: u64
+    pub last_size: u64
+    pub last_mtime_ns: i64
+}
+
+/// Tracks modified paths across a quiet settle window and verifies size/mtime stability
+/// before yielding paths for enqueueing.
+pub struct DebounceTracker {
+    priv entries: Vec<DirtyEntry>
+}
+
+pub fn DebounceTracker.new() -> DebounceTracker {
+    DebounceTracker { entries: [] }
+}
+
+pub fn DebounceTracker.len(d: DebounceTracker) -> u64 {
+    d.entries.len()
+}
+
+/// Records or refreshes a change event for `path`.
+pub fn DebounceTracker.record_change(
+    mut d: DebounceTracker,
+    path: str,
+    now_ns: u64,
+    size: u64,
+    mtime_ns: i64,
+) {
+    let norm = std.path.normalize(path)
+    for e in mut d.entries {
+        if e.path == norm {
+            e.last_event_ns = now_ns
+            e.last_size = size
+            e.last_mtime_ns = mtime_ns
+            return
+        }
+    }
+    d.entries.push(DirtyEntry {
+        path: norm
+        last_event_ns: now_ns
+        last_size: size
+        last_mtime_ns: mtime_ns
+    })
+}
+
+/// Removes `path` from pending changes (used on local delete so Telegram copies stay intact).
+pub fn DebounceTracker.remove_path(mut d: DebounceTracker, path: str) {
+    let norm = std.path.normalize(path)
+    let kept: Vec<DirtyEntry> = []
+    for e in d.entries {
+        if e.path != norm {
+            kept.push(e.clone())
+        }
+    }
+    d.entries = move kept
+}
+
+/// Emits paths that stayed quiet for `debounce_ms` and whose size & mtime remain stable.
+/// Paths that changed again on re-stat have their timer refreshed and remain pending.
+/// Paths that disappeared or are no longer eligible regular files are dropped.
+pub fn DebounceTracker.drain_ready(
+    mut d: DebounceTracker,
+    now_ns: u64,
+    debounce_ms: u64,
+) -> Vec<str> needs { std.sys.Fs } {
+    let wait_ns = debounce_ms.saturating_mul(1_000_000)
+    let ready: Vec<str> = []
+    let kept: Vec<DirtyEntry> = []
+    for e in d.entries {
+        if now_ns < e.last_event_ns.saturating_add(wait_ns) {
+            kept.push(e.clone())
+            continue
+        }
+        let st_opt = (try std.sys.Fs.stat(e.path)).ok()
+        let .Some(st) = st_opt else {
+            // File vanished before settling — drop without touching Telegram backups.
+            continue
+        }
+        if !(st.kind is .File) || st.len > MAX_LOCAL_UPLOAD_BYTES {
+            continue
+        }
+        if st.len != e.last_size || st.modified.ns != e.last_mtime_ns {
+            kept.push(DirtyEntry {
+                path: e.path.clone()
+                last_event_ns: now_ns
+                last_size: st.len
+                last_mtime_ns: st.modified.ns
+            })
+            continue
+        }
+        ready.push(e.path.clone())
+    }
+    d.entries = move kept
+    ready
+}
+
+/// Fast-path stat check against the newest matching job for `path`.
+/// Returns `false` when an identical `(size, mtime_ns)` is already completed or in flight.
+pub fn needs_upload_by_stat(
+    path: str,
+    size: u64,
+    mtime_ns: i64,
+    jobs: [BackupJob],
+) -> bool {
+    let n = jobs.len
+    if n == 0 {
+        return true
+    }
+    let norm = std.path.normalize(path)
+    for offset in 0..n {
+        let j = jobs[n - 1 - offset]
+        if std.path.normalize(j.source_path) != norm {
+            continue
+        }
+        match j.status {
+            .Completed | .Queued | .Running | .RetryPending => {
+                if j.file_size == size && j.modified_ns == mtime_ns {
+                    return false
+                }
+                return true
+            }
+            .Failed => return true
+        }
+    }
+    true
+}
+
+priv struct WatchScanFrame {
+    path: str
+    depth: u64
+}
+
+/// Walks all enabled watch targets (skipping symlinks, `data_dir`, `temp_dir`, ignored
+/// patterns, and oversized files) and returns files needing initial upload or re-upload.
+pub fn scan_watch_targets(
+    targets: [WatchTarget],
+    ignores: [str],
+    data_dir: str,
+    temp_dir: str,
+    jobs: [BackupJob],
+    max_files: u64,
+    max_depth: u64,
+) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if max_files == 0 {
+        return out
+    }
+    let stack: Vec<WatchScanFrame> = []
+    for t in targets {
+        if t.enabled {
+            stack.push(WatchScanFrame { path: t.path.clone(), depth: 0 })
+        }
+    }
+    while stack.len() > 0 && out.len() < max_files {
+        let frame = stack.pop() catch {
+            std.NotFound => break
+        }
+        let norm = std.path.normalize(frame.path)
+        if !data_dir.trim().is_empty() && is_path_inside(norm, data_dir) {
+            continue
+        }
+        if !temp_dir.trim().is_empty() && is_path_inside(norm, temp_dir) {
+            continue
+        }
+        if is_ignored_watch_path(norm, ignores) {
+            continue
+        }
+        let st_opt = (try std.sys.Fs.stat(norm)).ok()
+        let .Some(st) = st_opt else { continue }
+        match st.kind {
+            .File => {
+                if st.len > MAX_LOCAL_UPLOAD_BYTES {
+                    continue
+                }
+                if needs_upload_by_stat(norm, st.len, st.modified.ns, jobs) {
+                    let dup = for existing in out {
+                        if existing == norm { break true }
+                    } else {
+                        false
+                    }
+                    if !dup {
+                        out.push(norm)
+                    }
+                }
+            }
+            .Dir => {
+                if frame.depth >= max_depth { continue }
+                let children = (try std.sys.Fs.list(norm)).ok()
+                let .Some(list) = children else { continue }
+                for child in list {
+                    if child.kind is .Symlink { continue }
+                    if child.kind is .Dir || child.kind is .File {
+                        let child_path = std.path.join(norm, child.name)
+                        stack.push(WatchScanFrame { path: child_path, depth: frame.depth + 1 })
+                    }
+                }
+            }
+            _ => continue
+        }
+    }
+    out
+}
+
+priv fn watch_parse_lock_pid(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let pid = std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } | std.Overflow => return .None
+    }
+    if pid == 0 { .None } else { .Some(pid) }
+}
+
+priv fn watch_process_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    std.sys.Process.kill(pid, 0) catch {
+        std.os.Errno { code } => return code != std.os.ESRCH
+    }
+    true
+}
+
+priv fn acquire_watch_lock(data_dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    std.sys.Fs.make_dir_all(data_dir) catch {
+        std.sys.IoError { kind, path } => return .Err("failed to create data_dir '$path': $kind")
+    }
+    let lock_path = std.path.join(data_dir, WATCH_LOCK_FILE_NAME)
+    let my_pid = std.sys.Process.pid().to_u64()
+    loop (attempt: u64 = 0) {
+        let fd_res = try {
+            std.sys.Fs.open(lock_path, .CreateNew)?
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .Exists => {
+                    let raw = (try std.sys.Fs.read_text(lock_path)).ok() ?? ""
+                    if watch_parse_lock_pid(raw) is .Some(holder_pid) {
+                        if watch_process_alive(holder_pid) {
+                            return .Err("auto-backup daemon is already running (pid=$holder_pid)")
+                        }
+                    }
+                    if attempt >= 1 {
+                        return .Err("auto-backup lock '$lock_path' is held by another process")
+                    }
+                    let _ = try std.sys.Fs.remove(lock_path)
+                    continue(attempt + 1)
+                }
+                _ => return .Err("failed to create watch lock '$path': $kind")
+            }
+        }
+        let pid_bytes = std.bytes.of_str("$my_pid\n")
+        let write_err: Option<std.sys.IoKind> = .None
+        std.sys.Fs.write_all(fd_res, pid_bytes.view_of()) catch {
+            std.sys.IoError { kind, .. } => write_err = .Some(kind)
+        }
+        std.sys.Fs.close_quiet(move fd_res)
+        if write_err is .Some(kind) {
+            let _ = try std.sys.Fs.remove(lock_path)
+            return .Err("failed to write watch lock '$lock_path': $kind")
+        }
+        return .Ok(lock_path)
+    }
+}
+
+priv fn release_watch_lock(lock_path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(lock_path)
+}
+
+priv fn write_watch_daemon_status(data_dir: str, status: WatchDaemonStatus) needs { std.sys.Fs } {
+    let path = watch_status_path(data_dir)
+    let encoded = std.json.encode_pretty(status)
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(encoded))
+}
+
+/// Reads the live daemon status snapshot from `data_dir/watch-status.json`.
+/// Verifies the recorded PID is still alive so stale snapshots report `"stopped"`.
+pub fn read_watch_daemon_status(data_dir: str) -> WatchDaemonStatus needs { std.sys.Fs, std.sys.Process } {
+    if data_dir.trim().is_empty() {
+        return WatchDaemonStatus {}
+    }
+    let path = watch_status_path(data_dir)
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    if text.trim().is_empty() {
+        return WatchDaemonStatus {}
+    }
+    let status = std.json.decode<WatchDaemonStatus>(text) catch {
+        std.json.Bad { .. } => return WatchDaemonStatus {}
+    }
+    if status.pid == 0 || !watch_process_alive(status.pid) {
+        status.state = "stopped"
+        status.server_running = false
+        status.pending_changes = 0
+    }
+    status
+}
+
+priv struct ResolvedTarget {
+    path: str
+    is_dir: bool
+}
+
+priv fn attach_watch_targets(
+    mut w: watch.Watch,
+    targets: [WatchTarget],
+    data_dir: str,
+    temp_dir: str,
+) -> Vec<ResolvedTarget> needs { std.sys.Fs } {
+    let active: Vec<ResolvedTarget> = []
+    for t in targets {
+        if !t.enabled { continue }
+        let valid = match validate_watch_target_path(t.path, data_dir, temp_dir) {
+            .Ok(p) => p
+            .Err(_) => continue
+        }
+        let st_opt = (try std.sys.Fs.stat(valid)).ok()
+        let .Some(st) = st_opt else { continue }
+        if st.kind is .Dir {
+            if w.attach(valid) is .Some(_) {
+                active.push(ResolvedTarget { path: valid, is_dir: true })
+            }
+        } else if st.kind is .File {
+            if parent_dir_of(valid) is .Some(parent) {
+                if w.attach(parent) is .Some(_) {
+                    active.push(ResolvedTarget { path: valid, is_dir: false })
+                }
+            }
+        }
+    }
+    active
+}
+
+priv fn file_mtime_ns(path: str) -> i64 needs { std.sys.Fs } {
+    let st_opt = (try std.sys.Fs.stat(path)).ok()
+    if st_opt is .Some(st) { st.modified.ns } else { 0 }
+}
+
+priv fn clone_server_config(src: ServerConfig) -> ServerConfig {
+    ServerConfig {
+        api_id: src.api_id
+        api_hash: src.api_hash.clone()
+        bind_host: src.bind_host.clone()
+        port: src.port
+        data_dir: src.data_dir.clone()
+        temp_dir: src.temp_dir.clone()
+        server_binary: src.server_binary.clone()
+        startup_timeout_ms: src.startup_timeout_ms
+        shutdown_timeout_ms: src.shutdown_timeout_ms
+        verbosity: src.verbosity
+    }
+}
+
+priv fn make_watch_config(auto_cfg: AutoBackupConfig) -> watch.Config {
+    watch.Config {
+        ignore: auto_cfg.ignore_patterns.clone()
+        coalesce_ms: 200u64
+        gitignore: auto_cfg.respect_gitignore
+    }
+}
+
+priv fn event_matches_any_target(path: str, active: [ResolvedTarget]) -> bool {
+    for t in active {
+        if matches_watch_target(path, t.path, t.is_dir) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn enqueue_watch_file(
+    mut store: BackupStore,
+    chat_id: str,
+    path: str,
+) -> Result<EnqueueOutcome, str> needs { std.sys.Fs, std.sys.Clock } {
+    let out = store.enqueue_file(chat_id, path) catch {
+        StateError.Io { message } | StateError.CorruptState { message } => return .Err(message)
+        StateError.JobNotFound { job_id } => return .Err("job not found: $job_id")
+        BotApiError.FileNotFound { path: fp } => return .Err("file not found: $fp")
+        BotApiError.FileTooLarge { path: fp, size, max_size } => return .Err("file too large: $fp ($size > $max_size bytes)")
+        BotApiError.FileChangedDuringUpload { path: fp } => return .Err("file changed while reading: $fp")
+        BotApiError.BadRequest { description } => return .Err(description)
+        BotApiError.Io { message } => return .Err(message)
+        _ => return .Err("unexpected error while reading '$path'")
+    }
+    .Ok(out)
+}
+
+priv fn run_watch_uploads(
+    mut manager: LocalBotApiManager,
+    mut store: BackupStore,
+    app_cfg: AppConfig,
+    ep: LocalEndpoint,
+    mut session_verified: bool,
+    seed: u64,
+) -> Result<BatchReport, str> needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } {
+    let rep = run_due_uploads_on_running_manager(mut manager, mut store, app_cfg, ep, mut session_verified, seed) catch {
+        ManagerError.Config { detail } => return .Err("server config error: $detail")
+        ManagerError.BinaryNotFound { searched } => return .Err("server binary not found (searched: $searched)")
+        ManagerError.BinaryNotExecutable { path } => return .Err("server binary not executable: $path")
+        ManagerError.UnsupportedPlatform { detail } => return .Err("unsupported platform: $detail")
+        ManagerError.PortInUse { port } => return .Err("port already in use: $port")
+        ManagerError.AlreadyLocked { lock_path, holder_pid } => return .Err("data dir locked ($lock_path, pid=$holder_pid)")
+        ManagerError.SpawnFailed { message } => return .Err("spawn failed: $message")
+        ManagerError.PrematureExit { exit_summary, stderr_redacted } => return .Err("server exited early ($exit_summary): $stderr_redacted")
+        ManagerError.StartupTimeout { timeout_ms, stderr_redacted } => return .Err("server startup timed out after ${timeout_ms}ms: $stderr_redacted")
+        ManagerError.NotRunning => return .Err("server not running")
+        ManagerError.Io { message } => return .Err("server IO error: $message")
+        BotApiError.Unauthorized { description } => return .Err("unauthorized bot token: $description")
+        BotApiError.Forbidden { description } => return .Err("forbidden (check channel permissions): $description")
+        BotApiError.BadRequest { description } => return .Err("bad request: $description")
+        BotApiError.NotFound { description } => return .Err("not found: $description")
+        BotApiError.RateLimited { retry_after_secs, description } => return .Err("rate limited (${retry_after_secs}s): $description")
+        BotApiError.ServerError { status, description } => return .Err("server error ($status): $description")
+        BotApiError.HttpStatus { status, description } => return .Err("HTTP $status: $description")
+        BotApiError.ConnectionFailed { detail } => return .Err("connection failed: $detail")
+        BotApiError.Timeout { detail } => return .Err("timeout: $detail")
+        BotApiError.InvalidResponse { detail } => return .Err("invalid response: $detail")
+        BotApiError.DisallowedEndpoint { message } => return .Err(message)
+        BotApiError.FileNotFound { path } => return .Err("file not found: $path")
+        BotApiError.FileTooLarge { path, size, max_size } => return .Err("file too large: $path ($size > $max_size bytes)")
+        BotApiError.FileChangedDuringUpload { path } => return .Err("file changed: $path")
+        BotApiError.ServerExited { detail } => return .Err("server exited: $detail")
+        BotApiError.Io { message } => return .Err("API IO error: $message")
+        StateError.Io { message } | StateError.CorruptState { message } => return .Err("state error: $message")
+        StateError.JobNotFound { job_id } => return .Err("job not found: $job_id")
+    }
+    .Ok(rep)
+}
+
+/// Runs the foreground Auto-Backup daemon loop until `SIGINT` or `SIGTERM`.
+/// Watches configured targets with Linux `inotify`, debounces changes, ignores
+/// temp/noisy files, starts the Local Bot API server on demand, and stops it
+/// cleanly after `idle_shutdown_ms` of inactivity.
+pub fn run_watch_daemon() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Signals, http.Client, std.Log } {
+    let app_cfg = load_app_config(.Some("config.toml"), .Some(".env")) catch {
+        err => {
+            std.sys.Stdio.eprintln("auto-backup configuration error: $err")
+            return 1
+        }
+    }
+    let watch_cfg_path = default_watch_config_path()
+    let user_cfg_path = default_config_path()
+    let data_dir = app_cfg.server.data_dir.clone()
+    let temp_dir = app_cfg.server.temp_dir.clone()
+
+    let lock_path = match acquire_watch_lock(data_dir) {
+        .Ok(p) => p
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("$msg")
+            return 1
+        }
+    }
+    defer release_watch_lock(lock_path)
+
+    let sig_watcher = std.sys.Signals.open([.Int, .Term]) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("failed to open signal watcher: $kind")
+            return 1
+        }
+    }
+    defer { let _ = try std.sys.SignalWatcher.close(move sig_watcher) }
+
+    let auto_cfg = load_auto_backup_config(watch_cfg_path)
+    let last_watch_cfg_mtime = file_mtime_ns(watch_cfg_path)
+    let last_user_cfg_mtime = file_mtime_ns(user_cfg_path)
+
+    let watcher = watch.Watch.open(make_watch_config(auto_cfg)) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("failed to initialize filesystem watcher: $kind")
+            return 1
+        }
+    }
+    let active_targets = attach_watch_targets(mut watcher, auto_cfg.targets.view_of(), data_dir, temp_dir)
+    let dirty = DebounceTracker.new()
+
+    let manager = LocalBotApiManager.new(clone_server_config(app_cfg.server))
+    let active_endpoint: Option<LocalEndpoint> = .None
+    let session_verified = false
+    let last_activity_ns = std.sys.Clock.now()
+    let last_retry_check_ns: u64 = 0
+    let lock_backoff_until_ns: u64 = 0
+    let need_initial_scan = auto_cfg.enabled && active_targets.len() > 0
+
+    let status = WatchDaemonStatus {
+        pid: std.sys.Process.pid().to_u64()
+        state: if auto_cfg.enabled { "watching" } else { "paused" }
+        server_running: false
+        watched_targets: active_targets.len()
+        pending_changes: 0
+        uploaded_count: 0
+        last_sync_ns: 0
+        last_event_path: .None
+        last_error: .None
+        updated_at_ns: std.sys.Clock.wall().ns
+    }
+    write_watch_daemon_status(data_dir, status)
+    std.sys.Stdio.write_out("tgcloud watch started (targets=${active_targets.len()} enabled=${auto_cfg.enabled})\n") ?? ()
+
+    let seed: u64 = 1
+    let events: Vec<watch.Event> = []
+    let overflows: Vec<watch.Overflow> = []
+
+    loop {
+        if ((try std.sys.Signals.try_recv(sig_watcher)).ok() ?? .None) is .Some(_) {
+            break
+        }
+
+        // Hot-reload auto-backup.json when changed from GUI or CLI.
+        let cur_watch_mtime = file_mtime_ns(watch_cfg_path)
+        if cur_watch_mtime != last_watch_cfg_mtime {
+            last_watch_cfg_mtime = cur_watch_mtime
+            auto_cfg = load_auto_backup_config(watch_cfg_path)
+            watch.Watch.close(move watcher)
+            watcher = watch.Watch.open(make_watch_config(auto_cfg)) catch {
+                std.sys.IoError { kind, .. } => {
+                    status.state = "error"
+                    status.last_error = .Some("watcher reload failed: $kind")
+                    status.updated_at_ns = std.sys.Clock.wall().ns
+                    write_watch_daemon_status(data_dir, status)
+                    let _ = manager.stop(app_cfg.server.shutdown_timeout_ms)
+                    manager.close(app_cfg.server.shutdown_timeout_ms)
+                    return 1
+                }
+            }
+            active_targets = attach_watch_targets(mut watcher, auto_cfg.targets.view_of(), data_dir, temp_dir)
+            status.watched_targets = active_targets.len()
+            if auto_cfg.enabled && active_targets.len() > 0 {
+                need_initial_scan = true
+            }
+        }
+
+        // Hot-reload user config.toml if credentials changed.
+        let cur_user_mtime = file_mtime_ns(user_cfg_path)
+        if cur_user_mtime != last_user_cfg_mtime {
+            last_user_cfg_mtime = cur_user_mtime
+            if (try load_app_config(.Some("config.toml"), .Some(".env"))).ok() is .Some(reloaded) {
+                app_cfg = move reloaded
+                session_verified = false
+            }
+        }
+
+        // Initial / post-reload / post-overflow catch-up scan.
+        if need_initial_scan {
+            need_initial_scan = false
+            let store_opt = (try BackupStore.open(app_cfg.state_file)).ok()
+            let existing_jobs: Vec<BackupJob> = []
+            if store_opt is .Some(st) {
+                for j in st.jobs_view() {
+                    existing_jobs.push(j.clone())
+                }
+            }
+            let candidates = scan_watch_targets(
+                auto_cfg.targets.view_of(),
+                auto_cfg.ignore_patterns.view_of(),
+                data_dir,
+                temp_dir,
+                existing_jobs.view_of(),
+                2_000,
+                16,
+            )
+            let scan_now = std.sys.Clock.now()
+            for cp in candidates {
+                if (try std.sys.Fs.stat(cp)).ok() is .Some(fst) && fst.kind is .File {
+                    dirty.record_change(cp, scan_now, fst.len, fst.modified.ns)
+                }
+            }
+        }
+
+        events.clear()
+        let _ = watcher.next_batch(mut events, 1_000) catch {
+            std.sys.IoError { kind, .. } => {
+                status.last_error = .Some("watch poll error: $kind")
+                0u64
+            }
+        }
+
+        if ((try std.sys.Signals.try_recv(sig_watcher)).ok() ?? .None) is .Some(_) {
+            break
+        }
+
+        overflows.clear()
+        if watcher.take_overflow(mut overflows) > 0 {
+            need_initial_scan = true
+        }
+
+        let now_ns = std.sys.Clock.now()
+        for ev in events {
+            let norm = std.path.normalize(ev.path)
+            if is_path_inside(norm, data_dir) || is_path_inside(norm, temp_dir) {
+                continue
+            }
+            if !event_matches_any_target(norm, active_targets.view_of()) {
+                continue
+            }
+            if is_ignored_watch_path(norm, auto_cfg.ignore_patterns.view_of()) {
+                continue
+            }
+            match ev.kind {
+                .Delete => {
+                    // Never delete backups in Telegram; local deletes become Cloud Only.
+                    dirty.remove_path(norm)
+                }
+                .Create | .Update => {
+                    if (try std.sys.Fs.stat(norm)).ok() is .Some(st) {
+                        if st.kind is .File && st.len <= MAX_LOCAL_UPLOAD_BYTES {
+                            dirty.record_change(norm, now_ns, st.len, st.modified.ns)
+                            status.last_event_path = .Some(norm)
+                        }
+                    }
+                }
+            }
+        }
+
+        if auto_cfg.enabled {
+            let ready = dirty.drain_ready(now_ns, auto_cfg.debounce_ms)
+            let periodic_due = now_ns >= last_retry_check_ns.saturating_add(15_000_000_000)
+            if ready.len() > 0 || periodic_due {
+                last_retry_check_ns = now_ns
+                match try BackupStore.open(app_cfg.state_file) {
+                    .Ok(store) => {
+                        for rp in ready {
+                            let st_opt = (try std.sys.Fs.stat(rp)).ok()
+                            let .Some(fst) = st_opt else { continue }
+                            if !needs_upload_by_stat(rp, fst.len, fst.modified.ns, store.jobs_view()) {
+                                continue
+                            }
+                            if enqueue_watch_file(mut store, app_cfg.channel_id, rp) is .Err(err_msg) {
+                                status.last_error = .Some("enqueue failed: $err_msg")
+                            }
+                        }
+
+                        let due = store.due_job_ids(std.sys.Clock.now())
+                        if due.len() > 0 && std.sys.Clock.now() >= lock_backoff_until_ns {
+                            let ep_res: Result<LocalEndpoint, ManagerError> = if manager.is_running() {
+                                if active_endpoint is .Some(ep) {
+                                    .Ok(ep.clone())
+                                } else {
+                                    try manager.start()
+                                }
+                            } else {
+                                try manager.start()
+                            }
+                            match ep_res {
+                                .Ok(ep) => {
+                                    active_endpoint = .Some(ep.clone())
+                                    status.state = "uploading"
+                                    status.server_running = true
+                                    status.pending_changes = dirty.len()
+                                    status.updated_at_ns = std.sys.Clock.wall().ns
+                                    write_watch_daemon_status(data_dir, status)
+
+                                    let batch_res = run_watch_uploads(
+                                        mut manager,
+                                        mut store,
+                                        app_cfg,
+                                        ep,
+                                        mut session_verified,
+                                        seed,
+                                    )
+                                    seed += 1
+                                    last_activity_ns = std.sys.Clock.now()
+                                    match batch_res {
+                                        .Ok(rep) => {
+                                            status.uploaded_count += rep.completed
+                                            if rep.completed > 0 || rep.deduplicated > 0 {
+                                                status.last_sync_ns = std.sys.Clock.wall().ns
+                                                status.last_error = .None
+                                            }
+                                            if rep.failed > 0 {
+                                                status.last_error = .Some("${rep.failed} upload(s) failed; check Transfers")
+                                            }
+                                        }
+                                        .Err(err) => {
+                                            status.last_error = .Some("$err")
+                                        }
+                                    }
+                                }
+                                .Err(ManagerError.AlreadyLocked { .. }) => {
+                                    lock_backoff_until_ns = std.sys.Clock.now().saturating_add(5_000_000_000)
+                                    status.state = "waiting_lock"
+                                    status.last_error = .Some("Local Bot API lock busy; retrying shortly")
+                                }
+                                .Err(err) => {
+                                    lock_backoff_until_ns = std.sys.Clock.now().saturating_add(10_000_000_000)
+                                    status.state = "error"
+                                    status.last_error = .Some("server start failed: $err")
+                                }
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        status.last_error = .Some("job store error: $err")
+                    }
+                }
+            }
+        }
+
+        // Idle shutdown: stop the Local Bot API server cleanly once quiet past idle_shutdown_ms.
+        let idle_ns = auto_cfg.idle_shutdown_ms.saturating_mul(1_000_000)
+        let should_stop = manager.is_running() && dirty.len() == 0 && (
+            !auto_cfg.enabled || std.sys.Clock.now() >= last_activity_ns.saturating_add(idle_ns)
+        )
+        if should_stop {
+            let _ = manager.stop(app_cfg.server.shutdown_timeout_ms)
+            active_endpoint = .None
+            session_verified = false
+        }
+
+        status.server_running = manager.is_running()
+        status.pending_changes = dirty.len()
+        if status.state != "waiting_lock" {
+            status.state = if !auto_cfg.enabled {
+                "paused"
+            } else if status.last_error is .Some(_) && !status.server_running {
+                "watching"
+            } else {
+                "watching"
+            }
+        }
+        if std.sys.Clock.now() >= lock_backoff_until_ns && status.state == "waiting_lock" {
+            status.state = if auto_cfg.enabled { "watching" } else { "paused" }
+        }
+        status.updated_at_ns = std.sys.Clock.wall().ns
+        write_watch_daemon_status(data_dir, status)
+    }
+
+    // Graceful shutdown: stop watcher and Local Bot API child process.
+    watch.Watch.close(move watcher)
+    let _ = manager.stop(app_cfg.server.shutdown_timeout_ms)
+    manager.close(app_cfg.server.shutdown_timeout_ms)
+    status.state = "stopped"
+    status.server_running = false
+    status.pending_changes = 0
+    status.updated_at_ns = std.sys.Clock.wall().ns
+    write_watch_daemon_status(data_dir, status)
+    0
+}
+
+/// Returns the user systemd unit path (`~/.config/systemd/user/tgcloud-watch.service`).
+pub fn systemd_user_unit_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return std.path.join(xdg, "systemd/user/$SYSTEMD_UNIT_NAME")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return std.path.join(home, ".config/systemd/user/$SYSTEMD_UNIT_NAME")
+    }
+    ".config/systemd/user/$SYSTEMD_UNIT_NAME"
+}
+
+/// Resolves the executable path to embed in `tgcloud-watch.service` (preferring `APPIMAGE`).
+pub fn resolve_service_exec_path() -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var_non_empty("APPIMAGE") is .Some(appimage) {
+        return .Ok(appimage)
+    }
+    let self_exe = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to resolve executable path: $kind")
+    }
+    .Ok(self_exe)
+}
+
+/// Renders the systemd user service unit file for `tgcloud watch run`.
+pub fn render_systemd_unit(exec_path: str) -> str {
+    """
+    [Unit]
+    Description=TGCloud Auto-Backup File Watcher
+    After=network-online.target
+    Wants=network-online.target
+
+    [Service]
+    Type=simple
+    ExecStart="$exec_path" watch run
+    Restart=on-failure
+    RestartSec=5
+    KillSignal=SIGTERM
+    TimeoutStopSec=20
+
+    [Install]
+    WantedBy=default.target
+    """
+}
+
+priv fn run_systemctl_user(args: [str]) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "systemctl"
+        args: {
+            let full: Vec<str> = ["--user"]
+            for a in args {
+                full.push(a.clone())
+            }
+            full
+        }
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 10_000_000_000
+        raw_win_args: .None
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => return .Err("systemctl unavailable: $kind")
+        std.sys.Nonzero { output } => {
+            let msg = output.stderr.trim()
+            if msg.is_empty() {
+                return .Err(output.stdout.trim())
+            }
+            return .Err(msg)
+        }
+    }
+    .Ok(out.stdout.trim())
+}
+
+/// Queries whether `tgcloud-watch.service` is installed and active.
+pub fn query_systemd_service_state() -> ServiceState needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let unit_path = systemd_user_unit_path()
+    let installed = (try std.sys.Fs.exists(unit_path)).ok() ?? false
+    if !installed {
+        return .NotInstalled
+    }
+    match run_systemctl_user(["is-active", SYSTEMD_UNIT_NAME]) {
+        .Ok(state) => {
+            if state == "active" { .Active } else { .Inactive }
+        }
+        .Err(err) => {
+            if err == "inactive" || err == "failed" || err == "deactivating" {
+                .Inactive
+            } else if std.text.starts_with(err, "systemctl unavailable") {
+                .Unavailable
+            } else {
+                .Inactive
+            }
+        }
+    }
+}
+
+/// Writes, reloads, enables, and starts `tgcloud-watch.service`.
+pub fn install_systemd_user_service() -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let exec_path = match resolve_service_exec_path() {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let unit_path = systemd_user_unit_path()
+    if (try std.path.parent(unit_path)).ok() is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind, .. } => {
+                return .Err("failed to create systemd user dir '$parent': $kind")
+            }
+        }
+    }
+    let unit_text = "${render_systemd_unit(exec_path)}\n"
+    std.sys.Fs.write(unit_path, std.bytes.of_str(unit_text)) catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("failed to write systemd unit '$unit_path': $kind")
+        }
+    }
+    let _ = match run_systemctl_user(["daemon-reload"]) {
+        .Ok(s) => s
+        .Err(e) => return .Err("systemctl daemon-reload failed: $e")
+    }
+    let _ = match run_systemctl_user(["enable", "--now", SYSTEMD_UNIT_NAME]) {
+        .Ok(s) => s
+        .Err(e) => return .Err("systemctl enable --now failed: $e")
+    }
+    .Ok(unit_path)
+}
+
+/// Stops, disables, removes `tgcloud-watch.service`, and reloads systemd user units.
+pub fn uninstall_systemd_user_service() -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = run_systemctl_user(["disable", "--now", SYSTEMD_UNIT_NAME])
+    let unit_path = systemd_user_unit_path()
+    if (try std.sys.Fs.exists(unit_path)).ok() ?? false {
+        std.sys.Fs.remove(unit_path) catch {
+            std.sys.IoError { kind, .. } => {
+                return .Err("failed to remove '$unit_path': $kind")
+            }
+        }
+    }
+    let _ = run_systemctl_user(["daemon-reload"])
+    .Ok(())
+}
+
+/// Starts the installed `tgcloud-watch.service`.
+pub fn start_systemd_service() -> Result<(), str> needs { std.sys.Process } {
+    match run_systemctl_user(["start", SYSTEMD_UNIT_NAME]) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("failed to start $SYSTEMD_UNIT_NAME: $e")
+    }
+}
+
+/// Stops the running `tgcloud-watch.service`.
+pub fn stop_systemd_service() -> Result<(), str> needs { std.sys.Process } {
+    match run_systemctl_user(["stop", SYSTEMD_UNIT_NAME]) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("failed to stop $SYSTEMD_UNIT_NAME: $e")
+    }
+}

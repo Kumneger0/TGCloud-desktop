@@ -5,14 +5,14 @@
 <h1 align="center">TGCloud Desktop</h1>
 
 <p align="center">
-  A native Linux desktop backup client written in <a href="https://github.com/anomalyco/blood">Blood</a> (<code>v0.0.26</code>) that backs up files and folders to a private Telegram channel via Telegram's self-hosted <strong>Local Bot API server</strong>, with chunked <strong>HTTP Range streaming</strong> into <code>mpv</code> powered by <code>libtdjson.so</code>.
+  A native Linux desktop backup client written in <a href="https://github.com/anomalyco/blood">Blood</a> that backs up files and folders to your private Telegram channel using Telegram's self-hosted <strong>Local Bot API server</strong> (up to 2 GB per file).
 </p>
 
 ---
 
 ## Screenshots
 
-### Dark Mode · Cloud Drive File Browser
+### Dark Mode · File Browser
 ![TGCloud Dark Mode File Browser](docs/screenshots/tgcloud-dark.png)
 
 ### Light Mode · Grid View
@@ -22,29 +22,40 @@
 
 ## Features
 
-- **A1 · Cloud Drive file browser** (`browser.blood`, `gui.blood`):
+- **Native file browser**:
   - Quick Places sidebar (`Home`, `Desktop`, `Documents`, `Downloads`, `Pictures`, `Videos`, and `Telegram Vault`).
-  - Clickable breadcrumbs, live search filter, folders-first sorting (`Name`, `Size`, `Modified`), hidden-file toggle, and `List` / `Grid` views.
-  - Inline Telegram sync badges (`Synced #msg`, `Cloud Only #msg` when deleted locally, `Changed`, `Queued`, `Retry`, `Failed`, `N synced`, `Local`).
-  - One-click **Restore to Original** or **Restore to Folder…** with SHA-256 verification and non-overwriting filenames.
-  - Multi-select files and folders (recursive expansion skipping symlinks) with a bottom **Back Up to Telegram** bar and dark/light theme switch.
-- **In-app image preview & chunked video/audio streaming** (`tdjson.blood`, `stream.blood`, `preview.blood`):
-  - Pure-Blood C-ABI binding to pinned `libtdjson.so.1.8.71`.
-  - Loopback-only `127.0.0.1` HTTP/1.1 `Range` (`200`/`206`/`416`) streaming server pulling 512 KiB chunks via TDLib `downloadFile` into `mpv` without downloading the full file.
-  - GPU image and video-poster preview inside the right-edge Preview drawer (local files zero-download; cloud-only Vault images fetched on demand into `temp_dir`).
-- **Managed Local Bot API child process** (`manager.blood`):
-  - Discovers and verifies the bundled `telegram-bot-api` binary, allocates an ephemeral `127.0.0.1` port, prevents duplicate instances with a PID lockfile, polls readiness with bounded backoff, shuts down gracefully (`SIGTERM` → `SIGKILL` on timeout), and recovers cleanly from crashes.
-- **Loopback-only security & secret redaction** (`config.blood`):
-  - Strictly binds to `127.0.0.1` (blocks `https://api.telegram.org`, wildcard binds, and remote hosts).
-  - Keeps credentials in `std.Redacted<str>`, passes secrets only via child env vars (never argv), scrubs tokens/hashes from errors/stderr, and saves user config atomically with mode `0600`.
-- **Reliable backup job store** (`state.blood`, `backup.blood`, `bot_api.blood`):
-  - Streaming SHA-256 fingerprinting (fixed 64 KiB buffer), content deduplication, zero-buffering `file://` URI uploads up to 2000 MiB, atomic `fsync` state writes (`backup-jobs.json`), crash recovery of interrupted `Running` jobs, and bounded retries honoring `retry_after`.
+  - Clickable breadcrumbs, live search, sorting (`Name`, `Size`, `Modified`), hidden-file toggle, `List` / `Grid` views, and dark/light themes.
+  - Multi-select files and folders with inline sync badges (`Synced`, `Cloud Only` when deleted locally, `Changed`, `Queued`, `Failed`).
+- **Categorized Telegram Vault**:
+  - Organizes backups into **Images**, **Videos**, **Documents**, **Audio**, **Archives**, and **Cloud Only** with per-category counts and sizes.
+  - Search and pagination (60 items per page) to keep large libraries fast to browse.
+  - In-app image and video thumbnail preview, plus SHA-256-verified **Restore** to the original path or any folder you choose (without overwriting existing files).
+- **Auto-Backup**:
+  - Pick specific folders or files in the **Auto-Backup** drawer (or via CLI) to watch automatically for changes.
+  - Waits for writes to settle before uploading, skips temp/build files (`.git`, `node_modules`, `*.tmp`, `*.part`, `*.crdownload`), and keeps Telegram backups (`Cloud Only`) intact when files are deleted locally.
+  - Starts the local Bot API server on demand and stops it automatically after 60 seconds of inactivity.
+  - Optional one-click `systemd --user` background service so backups keep running even when the app window is closed.
+- **Private & reliable**:
+  - Runs Telegram's official Local Bot API server locally on `127.0.0.1` — uploads up to 2 GB per file with no third-party servers.
+  - Skips duplicate uploads, resumes cleanly after interruptions, retries transient errors, and stores credentials privately in `~/.config/tgcloud/config.toml` (mode `0600`).
+
+---
+
+## Setup (What You Need)
+
+Before your first backup, prepare:
+
+1. A **bot token** created via `@BotFather`.
+2. Your Telegram **API ID** and **API Hash** from [my.telegram.org](https://my.telegram.org).
+3. A **private Telegram channel** with your bot added as an admin (with permission to post messages).
+
+Enter these in the in-app **Settings** drawer, or set `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TGCLOUD_BOT_TOKEN`, and `TGCLOUD_CHANNEL_ID` via environment variables or a `.env` file. Never commit real credentials.
 
 ---
 
 ## Installation (Prebuilt Linux Releases)
 
-Download the latest release from **GitHub Releases**, verify `SHA256SUMS.txt`, and pick your preferred package:
+Download the latest release from **GitHub Releases**, verify `SHA256SUMS.txt`, and choose a package:
 
 ```sh
 sha256sum -c SHA256SUMS.txt
@@ -61,52 +72,49 @@ tar -xzf tgcloud-v*-linux-x86_64.tar.gz
 ./tgcloud-v*-linux-x86_64/tgcloud
 ```
 
-All packages bundle `telegram-bot-api`, `libtdjson.so.1.8.71`, and `libwgpu_native.so` with `$ORIGIN/lib` `RUNPATH`, so no `LD_LIBRARY_PATH` or manual library setup is needed. Recommended runtime tools for media preview/playback: `mpv`, `ffmpeg`, and `zenity`.
-
----
-
-## Building from Source
-
-### Prerequisites
-1. **Blood `v0.0.26`** with **Clang 19+** (required for C23 `#embed` in `pkg/ui/linux`).
-2. **`wgpu-native v29.0.1.1`** installed in `/usr/local/{include/webgpu,lib}`, plus Linux dev libraries (`wayland-client`, `xkbcommon`, `xcb`, `harfbuzz`, `freetype2`, `fontconfig`, `dbus-1`, `openssl`, `zlib`).
-3. **Bundled TDLib binaries** (built from pinned commits — see [docs/local-bot-api.md](docs/local-bot-api.md)):
-   ```sh
-   tools/build-local-bot-api.sh --jobs 2
-   tools/build-tdjson.sh --jobs 2
-   ```
-
-### Build, Test & Launch
-
-```sh
-export BLOOD_CC="$PWD/tools/blood-cc.sh"
-blood check
-blood lint browser.blood gui.blood tdjson.blood stream.blood preview.blood main.blood
-blood test
-blood build tgcloud.main -o ./tgcloud
-
-# Launch native desktop GUI (sets LD_LIBRARY_PATH for vendor/tdlib)
-tools/run-tgcloud.sh
-```
-
-*(Optional)* To run bare `./tgcloud` and all `blood test` cohorts without `tools/run-tgcloud.sh`:
-```sh
-sudo cp -a vendor/tdlib/linux-x86_64/lib/libtdjson.so* /usr/local/lib/ && sudo ldconfig
-```
+All packages include Telegram's Local Bot API server and required graphics libraries. Optional tools: `ffmpeg` (video thumbnails) and `zenity` (native file/folder pickers).
 
 ---
 
 ## CLI Usage
 
 ```sh
-tools/run-tgcloud.sh                 # Launch native desktop GUI
-tools/run-tgcloud.sh status          # Check Local Bot API binary & job queue summary
-tools/run-tgcloud.sh verify          # Start server, verify bot & channel, stop cleanly
-tools/run-tgcloud.sh backup <file>…  # Enqueue and upload files via Local Bot API
-tools/run-tgcloud.sh jobs            # List backup jobs & Telegram message IDs
-tools/run-tgcloud.sh restore <job_id> [--to <dir>] # Restore a backed-up file (SHA-256 verified)
-tools/run-tgcloud.sh stream <job_id> # Stream a backed-up video/audio into mpv
-tools/run-tgcloud.sh --help          # Show full help
+tgcloud                              # Launch the desktop GUI
+tgcloud status                       # Check server binary and job queue summary
+tgcloud verify                       # Verify bot token and channel access
+tgcloud backup <file>...             # Back up files to your Telegram channel
+tgcloud jobs                         # List backup jobs and Telegram message IDs
+tgcloud restore <job_id> [--to <dir>] # Restore a backed-up file (SHA-256 verified)
+tgcloud watch add <path>             # Add a folder or file to Auto-Backup
+tgcloud watch enable                 # Turn Auto-Backup on (also: disable, list, remove, status)
+tgcloud watch install-service        # Enable background watcher (systemd --user)
+tgcloud watch uninstall-service      # Stop and remove background watcher
+tgcloud --help                       # Show full help
 ```
 
-Configure `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TGCLOUD_BOT_TOKEN`, and `TGCLOUD_CHANNEL_ID` via the **Settings** drawer (`~/.config/tgcloud/config.toml`, mode `0600`), environment variables, or `.env`. Never commit real credentials. See [docs/local-bot-api.md](docs/local-bot-api.md) for architecture and upgrade notes.
+---
+
+## Building from Source
+
+### Prerequisites
+- **Blood `v0.0.26`** with **Clang 19+**.
+- **`wgpu-native v29.0.1.1`** in `/usr/local/{include/webgpu,lib}`, plus Linux dev libraries (`wayland-client`, `xkbcommon`, `xcb`, `harfbuzz`, `freetype2`, `fontconfig`, `dbus-1`, `openssl`, `zlib`).
+- Build the pinned Local Bot API server and TDLib binaries (see [docs/local-bot-api.md](docs/local-bot-api.md)):
+  ```sh
+  tools/build-local-bot-api.sh --jobs 2
+  tools/build-tdjson.sh --jobs 2
+  ```
+
+### Build & Run
+
+```sh
+export BLOOD_CC="$PWD/tools/blood-cc.sh"
+blood check
+blood test
+blood build tgcloud.main -o ./tgcloud
+
+# Launch from a source checkout
+tools/run-tgcloud.sh
+```
+
+See [docs/local-bot-api.md](docs/local-bot-api.md) for architecture and upgrade notes.

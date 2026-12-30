@@ -166,24 +166,45 @@ test "list_directory filters, sorts folders-first, and computes inline sync badg
     }
 }
 
-test "list_vault_entries deduplicates completed jobs and filters by query" {
-    let jobs: Vec<BackupJob> = [
-        make_test_job("j1", "/tmp/a.pdf", "a.pdf", 10, 0, .Completed, .Some(10), "sha_a1", 100),
-        make_test_job("j2", "/tmp/a.pdf", "a.pdf", 20, 0, .Completed, .Some(11), "sha_a2", 200),
-        make_test_job("j3", "/tmp/b.txt", "b.txt", 30, 0, .Failed, .None, "sha_b", 300),
-        make_test_job("j4", "/tmp/c.png", "c.png", 40, 0, .Completed, .Some(12), "sha_c", 400),
-    ]
-    let vault = list_vault_entries("", .Name, true, jobs.view_of())
-    assert vault.len() == 2
-    assert vault[0].name == "a.pdf"
-    assert vault[0].sync_badge == .Synced { msg_id: 11 }
-    assert vault[0].size == 20
-    assert vault[1].name == "c.png"
-    assert total_completed_bytes(jobs.view_of()) == 60
+test "list_vault_entries deduplicates completed jobs, marks CloudOnly, and filters by query" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-vault-")?
+        defer std.r#test.TempDir.close_quiet(move td)
 
-    let q = list_vault_entries("C.PNG", .Name, true, jobs.view_of())
-    assert q.len() == 1
-    assert q[0].name == "c.png"
+        let existing_a = td.join("a.pdf")?
+        std.sys.Fs.write(existing_a, std.bytes.of_str("present"))?
+        let missing_c = td.join("c.png")?
+
+        let jobs: Vec<BackupJob> = [
+            make_test_job("j1", existing_a, "a.pdf", 10, 0, .Completed, .Some(10), "sha_a1", 100),
+            make_test_job("j2", existing_a, "a.pdf", 20, 0, .Completed, .Some(11), "sha_a2", 200),
+            make_test_job("j3", "/tmp/b.txt", "b.txt", 30, 0, .Failed, .None, "sha_b", 300),
+            make_test_job("j4", missing_c, "c.png", 40, 0, .Completed, .Some(12), "sha_c", 400),
+        ]
+        let vault = list_vault_entries_filtered("", .All, .Name, true, jobs.view_of()).0
+        assert vault.len() == 2
+        assert vault[0].name == "a.pdf"
+        assert vault[0].sync_badge == .Synced { msg_id: 11 }
+        assert vault[0].size == 20
+        assert vault[1].name == "c.png"
+        assert vault[1].sync_badge == .CloudOnly { msg_id: 12 }
+        assert total_completed_bytes(jobs.view_of()) == 60
+
+        let q = list_vault_entries_filtered("C.PNG", .All, .Name, true, jobs.view_of()).0
+        assert q.len() == 1
+        assert q[0].name == "c.png"
+
+        // list_directory surfaces the deleted backed-up file as CloudOnly.
+        let dir_entries: Vec<BrowserEntry> = match list_directory(td.path(), false, "", .Name, true, jobs.view_of()) {
+            .Ok(list) => list
+            .Err(_) => []
+        }
+        assert dir_entries.len() == 2
+        assert dir_entries[0].name == "a.pdf"
+        assert dir_entries[0].sync_badge == .Synced { msg_id: 11 }
+        assert dir_entries[1].name == "c.png"
+        assert dir_entries[1].sync_badge == .CloudOnly { msg_id: 12 }
+    }
 }
 
 test "expand_selection_to_files expands nested folders and enforces bounds" {
@@ -209,5 +230,110 @@ test "expand_selection_to_files expands nested folders and enforces bounds" {
 
         let count_limited = expand_selection_to_files([top_file, dir1], 2, 4)
         assert count_limited.len() == 2
+    }
+}
+
+test "measure_dir_bytes and clear_cache_dir_safely clear contents safely and refuse roots" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-cache-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let cache = td.join("cache")?
+        let nested = std.path.join(cache, "td-stream-1")
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.Fs.write(std.path.join(cache, "thumb.bin"), std.bytes.of_str("12345"))?
+        std.sys.Fs.write(std.path.join(nested, "chunk.bin"), std.bytes.of_str("abcdef"))?
+
+        assert measure_dir_bytes(cache, 4) == 11
+        assert clear_cache_dir_safely("/", "/home/alice") is .Err(_)
+        assert clear_cache_dir_safely("/home/alice", "/home/alice") is .Err(_)
+
+        let freed: u64 = match clear_cache_dir_safely(cache, "/home/alice") {
+            .Ok(n) => n
+            .Err(_) => {
+                assert false
+                0
+            }
+        }
+        assert freed == 11
+        assert measure_dir_bytes(cache, 4) == 0
+        assert std.sys.Fs.exists(cache)?
+    }
+}
+
+test "vault_category_of maps FileCategory into expected VaultCategory buckets" {
+    assert vault_category_of(.Image) == .Images
+    assert vault_category_of(.Video) == .Videos
+    assert vault_category_of(.Pdf) == .Documents
+    assert vault_category_of(.Document) == .Documents
+    assert vault_category_of(.Code) == .Documents
+    assert vault_category_of(.Audio) == .Audio
+    assert vault_category_of(.Archive) == .Archives
+    assert vault_category_of(.Other) == .Other
+    assert classify_file_category("Godzilla.2014.srt", false) == .Document
+}
+
+test "list_vault_entries_filtered computes VaultStats and filters categories with query" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tgcloud-vault-cats-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let p_img = td.join("shot.png")?
+        let p_vid = td.join("clip.mp4")?
+        let p_pdf = td.join("report.pdf")?
+        let p_srt = td.join("subs.srt")?
+        let p_aud = td.join("song.mp3")?
+        let p_zip = td.join("bundle.zip")?
+        let p_oth = td.join("blob.xyz")?
+        let p_missing = td.join("gone.png")?
+
+        std.sys.Fs.write(p_img, std.bytes.of_str("1"))?
+        std.sys.Fs.write(p_vid, std.bytes.of_str("1"))?
+        std.sys.Fs.write(p_pdf, std.bytes.of_str("1"))?
+        std.sys.Fs.write(p_srt, std.bytes.of_str("1"))?
+        std.sys.Fs.write(p_aud, std.bytes.of_str("1"))?
+        std.sys.Fs.write(p_zip, std.bytes.of_str("1"))?
+        std.sys.Fs.write(p_oth, std.bytes.of_str("1"))?
+
+        let jobs: Vec<BackupJob> = [
+            make_test_job("j1", p_img, "shot.png", 10, 0, .Completed, .Some(1), "h1", 1),
+            make_test_job("j2", p_vid, "clip.mp4", 20, 0, .Completed, .Some(2), "h2", 2),
+            make_test_job("j3", p_pdf, "report.pdf", 30, 0, .Completed, .Some(3), "h3", 3),
+            make_test_job("j4", p_srt, "subs.srt", 40, 0, .Completed, .Some(4), "h4", 4),
+            make_test_job("j5", p_aud, "song.mp3", 50, 0, .Completed, .Some(5), "h5", 5),
+            make_test_job("j6", p_zip, "bundle.zip", 60, 0, .Completed, .Some(6), "h6", 6),
+            make_test_job("j7", p_oth, "blob.xyz", 70, 0, .Completed, .Some(7), "h7", 7),
+            make_test_job("j8", p_missing, "gone.png", 80, 0, .Completed, .Some(8), "h8", 8),
+        ]
+
+        let (all_entries, stats) = list_vault_entries_filtered("", .All, .Name, true, jobs.view_of())
+        assert all_entries.len() == 8
+        assert stats.total_count == 8
+        assert stats.total_bytes == 360
+        assert stats.images_count == 2
+        assert stats.images_bytes == 90
+        assert stats.videos_count == 1
+        assert stats.documents_count == 2
+        assert stats.documents_bytes == 70
+        assert stats.audio_count == 1
+        assert stats.archives_count == 1
+        assert stats.other_count == 1
+        assert stats.cloud_only_count == 1
+        assert stats.cloud_only_bytes == 80
+
+        let (imgs, _) = list_vault_entries_filtered("", .Images, .Name, true, jobs.view_of())
+        assert imgs.len() == 2
+
+        let (vids, _) = list_vault_entries_filtered("", .Videos, .Name, true, jobs.view_of())
+        assert vids.len() == 1
+        assert vids[0].name == "clip.mp4"
+
+        let (docs, _) = list_vault_entries_filtered("subs", .Documents, .Name, true, jobs.view_of())
+        assert docs.len() == 1
+        assert docs[0].name == "subs.srt"
+
+        let (cloud, _) = list_vault_entries_filtered("", .CloudOnly, .Name, true, jobs.view_of())
+        assert cloud.len() == 1
+        assert cloud[0].name == "gone.png"
     }
 }

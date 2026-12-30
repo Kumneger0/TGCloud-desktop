@@ -61,6 +61,7 @@ test "draw_gui renders A1 Cloud Drive list, grid, vault, drawers, and light them
         BrowserEntry { path: "/home/demo/Documents/photo.png", name: "photo.png", is_dir: false, category: .Image, size: 204800, modified_ns: 1_699_900_000_000_000_000, hidden: false, sync_badge: .Changed },
         BrowserEntry { path: "/home/demo/Documents/notes.md", name: "notes.md", is_dir: false, category: .Document, size: 1024, modified_ns: 1_699_800_000_000_000_000, hidden: false, sync_badge: .Local },
         BrowserEntry { path: "/home/demo/Documents/app.blood", name: "app.blood", is_dir: false, category: .Code, size: 8192, modified_ns: 1_699_700_000_000_000_000, hidden: false, sync_badge: .Queued },
+        BrowserEntry { path: "/home/demo/Documents/archive.zip", name: "archive.zip", is_dir: false, category: .Archive, size: 16384, modified_ns: 1_699_600_000_000_000_000, hidden: false, sync_badge: .CloudOnly { msg_id: 99 } },
     ]
     s.jobs.push(BackupJob {
         id: "job-1"
@@ -131,9 +132,15 @@ test "draw_gui renders A1 Cloud Drive list, grid, vault, drawers, and light them
         s.transfers_open = true
         let _ = scene.step_host_with(s, mut win, draw_gui)
 
-        // Settings drawer open
+        // Settings drawer open (collapsed Advanced)
         s.transfers_open = false
         s.settings_open = true
+        s.advanced_settings_open = false
+        s.cache_size_bytes = 2_097_152
+        let _ = scene.step_host_with(s, mut win, draw_gui)
+
+        // Settings drawer open (expanded Advanced)
+        s.advanced_settings_open = true
         let _ = scene.step_host_with(s, mut win, draw_gui)
 
         // Light theme
@@ -185,4 +192,94 @@ test "absorb_pending_secrets and build_config_from_gui capture un-saved token fi
     let msg = format_config_error(ConfigError.MissingCredential { field: "bot_token", message: "raw" })
     assert msg.contains("Settings")
     assert !msg.contains("MissingCredential")
+}
+
+test "draw_gui renders Auto-Backup drawer in dark and light themes and handles toggle/remove" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(local_http_fetch_config()), std.Log.Null } {
+        let dir = "/tmp/tgcloud-gui-autobackup-test"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let cfg_path = std.path.join(dir, "auto-backup.json")
+        let s = init_demo_gui_state(true, false)
+        s.watch_cfg_path = cfg_path.clone()
+        s.watch_cfg = default_auto_backup_config()
+        s.watch_cfg.targets.push(WatchTarget { path: "/home/demo/Documents", enabled: true })
+        s.watch_cfg.targets.push(WatchTarget { path: "/home/demo/Pictures", enabled: false })
+        s.watch_status = WatchDaemonStatus {
+            pid: 4242
+            state: "watching"
+            server_running: false
+            watched_targets: 2
+            pending_changes: 1
+            uploaded_count: 5
+        }
+        s.watch_service_state = .Active
+        s.autobackup_open = true
+
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<GuiMsg>(512, 1160.0, 740.0)
+        scene.prefer(.Instant)
+
+        provide { ui.WindowHost } {
+            let _ = scene.step_host_with(s, mut win, draw_gui)
+            s.dark_mode = false
+            let _ = scene.step_host_with(s, mut win, draw_gui)
+        }
+
+        let cmds = ui.Cmds<GuiMsg>.new()
+        handle_gui_msg(mut s, .ToggleAutoBackupEnabled, mut cmds)
+        assert s.watch_cfg.enabled
+        assert load_auto_backup_config(cfg_path).enabled
+
+        handle_gui_msg(mut s, .WatchToggleTarget("/home/demo/Pictures"), mut cmds)
+        assert s.watch_cfg.targets[1].enabled
+
+        handle_gui_msg(mut s, .WatchRemoveTarget("/home/demo/Documents"), mut cmds)
+        assert s.watch_cfg.targets.len() == 1
+        assert s.watch_cfg.targets[0].path == "/home/demo/Pictures"
+    }
+}
+
+test "draw_gui renders categorized Telegram Vault overview, drill-in, and pagination" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(local_http_fetch_config()), std.Log.Null } {
+        let s = init_demo_gui_state(true, false)
+        s.in_vault_view = true
+        s.active_place_id = "vault"
+        s.vault_category = .All
+        s.vault_stats = VaultStats {
+            total_count: 3
+            total_bytes: 358_613_196
+            images_count: 1
+            images_bytes: 6_291_456
+            videos_count: 1
+            videos_bytes: 268_435_456
+            documents_count: 1
+            documents_bytes: 83_886_284
+        }
+
+        let win = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<GuiMsg>(512, 1160.0, 740.0)
+        scene.prefer(.Instant)
+
+        provide { ui.WindowHost } {
+            let _ = scene.step_host_with(s, mut win, draw_gui)
+            s.vault_category = .Images
+            s.dark_mode = false
+            let _ = scene.step_host_with(s, mut win, draw_gui)
+        }
+
+        let cmds = ui.Cmds<GuiMsg>.new()
+        let prev_limit = s.visible_limit
+        handle_gui_msg(mut s, .LoadMoreEntries, mut cmds)
+        assert s.visible_limit == prev_limit + 60
+
+        handle_gui_msg(mut s, .SetVaultCategory(.Videos), mut cmds)
+        assert s.vault_category == .Videos
+        assert s.visible_limit == 60
+
+        handle_gui_msg(mut s, .NavigateUp, mut cmds)
+        assert s.vault_category == .All
+    }
 }

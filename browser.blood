@@ -14,10 +14,99 @@ pub enum FileCategory {
     Other
 }
 
+/// Top-level browsing bucket inside the virtual Telegram Vault.
+@derive(Copy, Eq, Show)
+pub enum VaultCategory {
+    All
+    Images
+    Videos
+    Documents
+    Audio
+    Archives
+    Other
+    CloudOnly
+}
+
+/// Per-category counts and byte totals computed across all unique completed backups.
+@derive(Eq, Show)
+pub struct VaultStats {
+    pub total_count: u64 = 0
+    pub total_bytes: u64 = 0
+    pub images_count: u64 = 0
+    pub images_bytes: u64 = 0
+    pub videos_count: u64 = 0
+    pub videos_bytes: u64 = 0
+    pub documents_count: u64 = 0
+    pub documents_bytes: u64 = 0
+    pub audio_count: u64 = 0
+    pub audio_bytes: u64 = 0
+    pub archives_count: u64 = 0
+    pub archives_bytes: u64 = 0
+    pub other_count: u64 = 0
+    pub other_bytes: u64 = 0
+    pub cloud_only_count: u64 = 0
+    pub cloud_only_bytes: u64 = 0
+}
+
+/// Maps a fine-grained `FileCategory` into a Vault browsing bucket.
+pub fn vault_category_of(cat: FileCategory) -> VaultCategory {
+    match cat {
+        .Image => .Images
+        .Video => .Videos
+        .Pdf | .Document | .Code => .Documents
+        .Audio => .Audio
+        .Archive => .Archives
+        .Dir | .Other => .Other
+    }
+}
+
+/// Human-readable label for a `VaultCategory`.
+pub fn vault_category_label(cat: VaultCategory) -> str {
+    match cat {
+        .All => "All"
+        .Images => "Images"
+        .Videos => "Videos"
+        .Documents => "Documents"
+        .Audio => "Audio"
+        .Archives => "Archives"
+        .Other => "Other"
+        .CloudOnly => "Cloud Only"
+    }
+}
+
+/// Returns the number of unique backed-up files in `cat`.
+pub fn VaultStats.count_for(st: VaultStats, cat: VaultCategory) -> u64 {
+    match cat {
+        .All => st.total_count
+        .Images => st.images_count
+        .Videos => st.videos_count
+        .Documents => st.documents_count
+        .Audio => st.audio_count
+        .Archives => st.archives_count
+        .Other => st.other_count
+        .CloudOnly => st.cloud_only_count
+    }
+}
+
+/// Returns the total byte size of unique backed-up files in `cat`.
+pub fn VaultStats.bytes_for(st: VaultStats, cat: VaultCategory) -> u64 {
+    match cat {
+        .All => st.total_bytes
+        .Images => st.images_bytes
+        .Videos => st.videos_bytes
+        .Documents => st.documents_bytes
+        .Audio => st.audio_bytes
+        .Archives => st.archives_bytes
+        .Other => st.other_bytes
+        .CloudOnly => st.cloud_only_bytes
+    }
+}
+
 /// Inline Telegram backup state shown next to each file or folder in the browser.
 @derive(Copy, Eq, Show)
 pub enum SyncBadge {
     Synced { msg_id: i64 }
+    CloudOnly { msg_id: i64 }
     Changed
     Queued
     RetryPending
@@ -96,7 +185,7 @@ pub fn classify_file_category(name: str, is_dir: bool) -> FileCategory {
         "pdf" => .Pdf
         "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" => .Archive
         "blood" | "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "h" | "cpp" | "hpp" | "java" | "sh" | "zsh" | "bash" | "toml" | "json" | "yaml" | "yml" | "sql" | "html" | "css" | "xml" => .Code
-        "md" | "txt" | "doc" | "docx" | "odt" | "rtf" | "csv" | "xls" | "xlsx" | "ppt" | "pptx" => .Document
+        "md" | "txt" | "doc" | "docx" | "odt" | "rtf" | "csv" | "xls" | "xlsx" | "ppt" | "pptx" | "srt" | "vtt" | "ass" | "epub" | "log" => .Document
         _ => .Other
     }
 }
@@ -344,6 +433,8 @@ pub fn list_directory(
         }
     }
     let q_lower = ascii_lower_str(query.trim())
+    let clean_dir = trim_trailing_slashes(dir_path)
+    let seen_paths: Vec<str> = []
     let entries: Vec<BrowserEntry> = []
     for entry in raw_entries {
         let is_hidden = entry.hidden || std.text.starts_with(entry.name, ".")
@@ -351,6 +442,7 @@ pub fn list_directory(
         if !q_lower.is_empty() && !ascii_lower_str(entry.name).contains(q_lower) { continue }
 
         let full_path = std.path.join(dir_path, entry.name)
+        seen_paths.push(full_path.clone())
         let st_opt = (try std.sys.Fs.stat(full_path)).ok()
         let (is_dir, size, modified_ns) = match st_opt {
             .Some(st) => (st.kind is .Dir, st.len, st.modified.ns)
@@ -374,47 +466,121 @@ pub fn list_directory(
             sync_badge
         })
     }
+    // Surface backed-up files that once lived in this folder but are now missing locally.
+    let n_jobs = jobs.len
+    if n_jobs > 0 {
+        for offset in 0..n_jobs {
+            let j = jobs[n_jobs - 1 - offset]
+            if !(j.status is .Completed) { continue }
+            let parent_opt = parent_dir_of(j.source_path)
+            if !(parent_opt is .Some(p)) || trim_trailing_slashes(p) != clean_dir { continue }
+            if contains_str(seen_paths.view_of(), j.source_path) { continue }
+            seen_paths.push(j.source_path.clone())
+            let is_hidden = std.text.starts_with(j.file_name, ".")
+            if !show_hidden && is_hidden { continue }
+            if !q_lower.is_empty() && !ascii_lower_str(j.file_name).contains(q_lower) { continue }
+            entries.push(BrowserEntry {
+                path: j.source_path.clone()
+                name: j.file_name.clone()
+                is_dir: false
+                category: classify_file_category(j.file_name, false)
+                size: j.file_size
+                modified_ns: j.updated_at_ns
+                hidden: is_hidden
+                sync_badge: .CloudOnly { msg_id: j.telegram_message_id ?? 0 }
+            })
+        }
+    }
     entries.sort_by({ a, b => compare_entries(a, b, sort_by, sort_asc) })
     .Ok(move entries)
 }
 
-/// Returns deduplicated completed backups for the virtual Telegram Vault place.
-pub fn list_vault_entries(
+/// Computes deduplicated Vault entries filtered by `category` and `query`, plus
+/// aggregate per-category stats in a single pass (calling `Fs.exists` once per unique path).
+pub fn list_vault_entries_filtered(
     query: str,
+    category: VaultCategory,
     sort_by: SortField,
     sort_asc: bool,
     jobs: [BackupJob],
-) -> Vec<BrowserEntry> {
+) -> (Vec<BrowserEntry>, VaultStats) needs { std.sys.Fs } {
     let q_lower = ascii_lower_str(query.trim())
     let seen: Vec<str> = []
     let entries: Vec<BrowserEntry> = []
+    let stats = VaultStats {}
     let n = jobs.len
     if n == 0 {
-        return entries
+        return (entries, stats)
     }
     for offset in 0..n {
         let j = jobs[n - 1 - offset]
         if !(j.status is .Completed) { continue }
         if contains_str(seen.view_of(), j.source_path) { continue }
         seen.push(j.source_path.clone())
+
+        let file_cat = classify_file_category(j.file_name, false)
+        let bucket = vault_category_of(file_cat)
+        let exists = (try std.sys.Fs.exists(j.source_path)).ok() ?? false
+
+        stats.total_count += 1
+        stats.total_bytes += j.file_size
+        match bucket {
+            .Images => {
+                stats.images_count += 1
+                stats.images_bytes += j.file_size
+            }
+            .Videos => {
+                stats.videos_count += 1
+                stats.videos_bytes += j.file_size
+            }
+            .Documents => {
+                stats.documents_count += 1
+                stats.documents_bytes += j.file_size
+            }
+            .Audio => {
+                stats.audio_count += 1
+                stats.audio_bytes += j.file_size
+            }
+            .Archives => {
+                stats.archives_count += 1
+                stats.archives_bytes += j.file_size
+            }
+            _ => {
+                stats.other_count += 1
+                stats.other_bytes += j.file_size
+            }
+        }
+        if !exists {
+            stats.cloud_only_count += 1
+            stats.cloud_only_bytes += j.file_size
+        }
+
+        let cat_ok = match category {
+            .All => true
+            .CloudOnly => !exists
+            other => bucket == other
+        }
+        if !cat_ok { continue }
+
         if !q_lower.is_empty() {
             let name_hit = ascii_lower_str(j.file_name).contains(q_lower)
             let path_hit = ascii_lower_str(j.source_path).contains(q_lower)
             if !name_hit && !path_hit { continue }
         }
+        let msg_id = j.telegram_message_id ?? 0
         entries.push(BrowserEntry {
             path: j.source_path.clone()
             name: j.file_name.clone()
             is_dir: false
-            category: classify_file_category(j.file_name, false)
+            category: file_cat
             size: j.file_size
             modified_ns: j.updated_at_ns
             hidden: false
-            sync_badge: .Synced { msg_id: j.telegram_message_id ?? 0 }
+            sync_badge: if exists { .Synced { msg_id } } else { .CloudOnly { msg_id } }
         })
     }
     entries.sort_by({ a, b => compare_entries(a, b, sort_by, sort_asc) })
-    entries
+    (entries, stats)
 }
 
 struct WalkFrame {
@@ -491,4 +657,65 @@ pub fn total_completed_bytes(jobs: [BackupJob]) -> u64 {
         total += j.file_size
     }
     total
+}
+
+/// Sums regular file sizes under `dir_path` without following symlinks.
+/// Returns `0` cleanly when the directory does not exist or cannot be read.
+pub fn measure_dir_bytes(dir_path: str, max_depth: u64) -> u64 needs { std.sys.Fs } {
+    if dir_path.trim().is_empty() {
+        return 0
+    }
+    let stack: Vec<WalkFrame> = [WalkFrame { path: dir_path.clone(), depth: 0 }]
+    let total: u64 = 0
+    while stack.len() > 0 {
+        let frame = stack.pop() catch {
+            std.NotFound => break
+        }
+        let st_opt = (try std.sys.Fs.stat(frame.path)).ok()
+        let .Some(st) = st_opt else { continue }
+        match st.kind {
+            .File => total += st.len
+            .Dir => {
+                if frame.depth >= max_depth { continue }
+                let children = (try std.sys.Fs.list(frame.path)).ok()
+                let .Some(list) = children else { continue }
+                for child in list {
+                    if child.kind is .Symlink { continue }
+                    if child.kind is .Dir || child.kind is .File {
+                        stack.push(WalkFrame {
+                            path: std.path.join(frame.path, child.name)
+                            depth: frame.depth + 1
+                        })
+                    }
+                }
+            }
+            _ => continue
+        }
+    }
+    total
+}
+
+/// Removes all children inside `cache_dir` while preserving the directory itself.
+/// Refuses system roots, `/tmp`, `/home`, and `home_dir`.
+pub fn clear_cache_dir_safely(cache_dir: str, home_dir: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let trimmed = cache_dir.trim()
+    if is_unsafe_temp_dir(trimmed, home_dir) {
+        return .Err("Refusing to clear unsafe cache path '$trimmed'. Choose a dedicated subfolder such as ~/.cache/tgcloud.")
+    }
+    let freed = measure_dir_bytes(trimmed, 6)
+    let entries = std.sys.Fs.list(trimmed) catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => return .Ok(0)
+            _ => return .Err("Cannot read cache folder '$trimmed': $kind")
+        }
+    }
+    for entry in entries {
+        let child_path = std.path.join(trimmed, entry.name)
+        std.sys.Fs.remove_tree(child_path) catch {
+            std.sys.IoError { kind, .. } => {
+                return .Err("Failed to remove '$child_path': $kind")
+            }
+        }
+    }
+    .Ok(freed)
 }

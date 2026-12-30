@@ -126,6 +126,25 @@ pub struct AppConfig {
     pub request_timeout_ms: u64 = 120_000
 }
 
+/// Returns `true` if `path` is empty, a system root directory, or matches `home_dir`.
+/// Prevents destructive cleanup operations from ever targeting user or system roots.
+pub fn is_unsafe_temp_dir(path: str, home_dir: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let norm = std.path.normalize(trimmed)
+    match norm {
+        "" | "/" | "/home" | "/root" | "/tmp" | "/var" | "/var/tmp" | "/usr" | "/etc" | "/opt" => return true
+        _ => ()
+    }
+    let h = home_dir.trim()
+    if !h.is_empty() && norm == std.path.normalize(h) {
+        return true
+    }
+    false
+}
+
 /// Validates server configuration without echoing secret values in errors.
 pub fn ServerConfig.validate(c: ServerConfig) fails { ConfigError } {
     if c.api_id <= 0 {
@@ -157,6 +176,12 @@ pub fn ServerConfig.validate(c: ServerConfig) fails { ConfigError } {
         fail ConfigError.InvalidValue {
             field: "temp_dir"
             message: "ephemeral temp_dir must not be empty"
+        }
+    }
+    if is_unsafe_temp_dir(c.temp_dir, "") {
+        fail ConfigError.InvalidValue {
+            field: "temp_dir"
+            message: "temp_dir must be a dedicated subfolder, not a system root directory"
         }
     }
     if std.path.normalize(c.data_dir) == std.path.normalize(c.temp_dir) {
@@ -318,13 +343,16 @@ priv fn default_data_root() -> str needs { std.sys.Env } {
 }
 
 priv fn default_temp_root() -> str needs { std.sys.Env } {
-    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(rt) {
-        return std.path.join(rt, "tgcloud-bot-api")
+    if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(cache) {
+        return std.path.join(cache, "tgcloud")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return std.path.join(home, ".cache/tgcloud")
     }
     if std.sys.Env.var_non_empty("TMPDIR") is .Some(tmp) {
-        return std.path.join(tmp, "tgcloud-bot-api")
+        return std.path.join(tmp, "tgcloud-cache")
     }
-    "/tmp/tgcloud-bot-api"
+    "/tmp/tgcloud-cache"
 }
 
 priv fn parse_optional_u16(snap: config.Snapshot, key: str, fallback: u16) -> u16 fails { ConfigError } {

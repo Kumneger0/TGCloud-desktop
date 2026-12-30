@@ -169,3 +169,23 @@ test "save_user_config writes TOML that load_app_config reloads cleanly" {
         }
     }
 }
+
+test "is_unsafe_temp_dir and ServerConfig reject root, tmp, home, and empty cache dirs" {
+    assert is_unsafe_temp_dir("", "/home/alice")
+    assert is_unsafe_temp_dir("/", "/home/alice")
+    assert is_unsafe_temp_dir("/tmp", "/home/alice")
+    assert is_unsafe_temp_dir("/tmp/", "/home/alice")
+    assert is_unsafe_temp_dir("/home", "/home/alice")
+    assert is_unsafe_temp_dir("/home/alice", "/home/alice")
+    assert is_unsafe_temp_dir("/home/alice/", "/home/alice")
+    assert !is_unsafe_temp_dir("/home/alice/.cache/tgcloud", "/home/alice")
+    assert !is_unsafe_temp_dir("/tmp/tgcloud-cache", "/home/alice")
+
+    let bad_temp = ServerConfig {
+        api_id: 12345
+        api_hash: std.Redacted.new("0123456789abcdef0123456789abcdef")
+        data_dir: "/tmp/tgcloud-data"
+        temp_dir: "/tmp"
+    }
+    assert (try bad_temp.validate()).is_err()
+}
