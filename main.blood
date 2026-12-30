@@ -103,7 +103,7 @@ priv fn cmd_verify() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std
     0
 }
 
-priv fn cmd_jobs() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+priv fn cmd_jobs(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let cfg = load_app_config(.Some("config.toml"), .Some(".env")) catch {
         err => {
             std.sys.Stdio.eprintln("configuration error: $err")
@@ -115,6 +115,38 @@ priv fn cmd_jobs() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
             std.sys.Stdio.eprintln("failed to open job store: $err")
             return 1
         }
+    }
+    if args.len() > 0 {
+        if args[0] == "clear-pending" {
+            match store.clear_pending_jobs() {
+                .Ok(n) => {
+                    std.sys.Stdio.write_out("removed $n pending/failed job(s)\n") ?? ()
+                    return 0
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("failed to clear queue: $e")
+                    return 1
+                }
+            }
+        }
+        if args[0] == "remove" {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: tgcloud jobs remove <job_id>")
+                return 2
+            }
+            match store.remove_job(args[1]) {
+                .Ok(_) => {
+                    std.sys.Stdio.write_out("removed job ${args[1]}\n") ?? ()
+                    return 0
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("failed to remove job: $e")
+                    return 1
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("unknown jobs subcommand '${args[0]}' (use: jobs [remove <job_id>|clear-pending])")
+        return 2
     }
     let jobs = store.jobs_view()
     if jobs.len() == 0 {
@@ -813,7 +845,7 @@ pub fn main() -> u8 {
             }
             "status" => cmd_status()
             "verify" => cmd_verify()
-            "jobs" => cmd_jobs()
+            "jobs" => cmd_jobs(args.view_of()[1..])
             "backup" => cmd_backup(args.view_of()[1..])
             "stream-serve" => cmd_stream_serve(args.view_of()[1..])
             "fetch-preview" => cmd_fetch_preview(args.view_of()[1..])

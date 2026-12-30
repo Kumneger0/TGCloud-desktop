@@ -177,6 +177,16 @@ struct WebCacheClearResp {
 }
 
 @derive(Eq, Show, std.Json)
+struct WebJobIdReq {
+    id: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+struct WebClearJobsResp {
+    removed: u64
+}
+
+@derive(Eq, Show, std.Json)
 struct WebPreviewResp {
     path: str
 }
@@ -1363,6 +1373,32 @@ priv fn handle_web_request(
                 .Err(e) => json_err(500, e)
             }
         }
+        // 23 is handled above (GET /api/thumb)
+        // 24: POST /api/jobs/remove
+        24 => {
+            let body = req.json<WebJobIdReq>() catch {
+                http.Answered { answer } => return security_headers(answer)
+            }
+            let (_, _, _, sf) = load_web_cfg_and_dirs()
+            let store = BackupStore.open(sf) catch {
+                err => return security_headers(json_err(500, "Job store error: $err"))
+            }
+            match store.remove_job(body.id) {
+                .Ok(_) => http.Response.json<WebOkBody>(200, WebOkBody { ok: true })
+                .Err(e) => json_err(400, e)
+            }
+        }
+        // 25: POST /api/jobs/clear-pending
+        25 => {
+            let (_, _, _, sf) = load_web_cfg_and_dirs()
+            let store = BackupStore.open(sf) catch {
+                err => return security_headers(json_err(500, "Job store error: $err"))
+            }
+            match store.clear_pending_jobs() {
+                .Ok(removed) => http.Response.json<WebClearJobsResp>(200, WebClearJobsResp { removed })
+                .Err(e) => json_err(500, e)
+            }
+        }
         _ => json_err(404, "Not found")
     }
     security_headers(resp)
@@ -1395,6 +1431,8 @@ pub layer WebApp(st_shared: std.sync.Shared<std.sync.Mutex<WebState>>): http.App
         b.add(.Post, "/api/open-data-dir", 21)?
         b.add(.Post, "/api/preview-image", 22)?
         b.add(.Get, "/api/thumb", 23)?
+        b.add(.Post, "/api/jobs/remove", 24)?
+        b.add(.Post, "/api/jobs/clear-pending", 25)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

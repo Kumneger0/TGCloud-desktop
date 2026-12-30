@@ -475,3 +475,62 @@ pub fn BackupStore.summary(s: BackupStore) -> JobSummary {
     }
     sum
 }
+
+/// Removes a single queued, retry-pending, or failed job from the persisted queue.
+/// Completed and running jobs are never removed.
+pub fn BackupStore.remove_job(
+    mut s: BackupStore,
+    job_id: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let kept: Vec<BackupJob> = []
+    let found = false
+    for job in s.state.jobs {
+        if job.id == job_id {
+            match job.status {
+                .Queued | .RetryPending | .Failed => {
+                    found = true
+                    continue
+                }
+                .Completed => return .Err("Cannot remove a completed backup job.")
+                .Running => return .Err("Cannot remove a job that is currently uploading.")
+            }
+        }
+        kept.push(job.clone())
+    }
+    if !found {
+        return .Err("Job '$job_id' not found.")
+    }
+    s.state.jobs = kept
+    s.save() catch {
+        StateError.Io { message } | StateError.CorruptState { message } => return .Err(message)
+        StateError.JobNotFound { job_id: jid } => return .Err("Job '$jid' not found.")
+    }
+    .Ok(true)
+}
+
+/// Removes all queued, retry-pending, and failed jobs while preserving completed and running jobs.
+pub fn BackupStore.clear_pending_jobs(
+    mut s: BackupStore,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let kept: Vec<BackupJob> = []
+    let removed: u64 = 0
+    for job in s.state.jobs {
+        match job.status {
+            .Queued | .RetryPending | .Failed => {
+                removed += 1
+            }
+            .Completed | .Running => {
+                kept.push(job.clone())
+            }
+        }
+    }
+    if removed == 0 {
+        return .Ok(0)
+    }
+    s.state.jobs = kept
+    s.save() catch {
+        StateError.Io { message } | StateError.CorruptState { message } => return .Err(message)
+        StateError.JobNotFound { job_id: jid } => return .Err("Job '$jid' not found.")
+    }
+    .Ok(removed)
+}

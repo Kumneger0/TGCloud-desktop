@@ -534,6 +534,18 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
     return { Completed:'ok', Queued:'accent', Running:'warn', RetryPending:'warn', Failed:'danger' }[st] || '';
   }
 
+  function renderJobRows() {
+    return (state.jobs || []).map(j => {
+      const canRm = j.status === 'Queued' || j.status === 'RetryPending' || j.status === 'Failed';
+      return '<div class="job-row"><div class="job-top"><span class="job-name">' + esc(j.file_name) + '</span>' +
+        '<span class="badge ' + jobStatusTone(j.status) + '">' + esc(j.status) + '</span>' +
+        (canRm ? '<button class="icon-btn" data-act="rm-job" data-id="' + esc(j.id) + '" title="Remove from queue">×</button>' : '') +
+        '</div>' +
+        '<div class="job-meta">' + fmtBytes(j.file_size) + ' · ' + (j.telegram_message_id ? ('msg ' + j.telegram_message_id) : 'pending') + ' · tries ' + j.attempt_count + '</div>' +
+        (j.last_error ? '<div class="job-err">' + esc(j.last_error) + '</div>' : '') + '</div>';
+    }).join('') || '<div class="note">No backup jobs recorded yet.</div>';
+  }
+
   async function loadBoot() {
     state.boot = await api('/api/state');
     if (!state.boot.binary_ok) {
@@ -1034,26 +1046,22 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
       title = 'Transfers & Queue';
       const sm = (state.boot && state.boot.summary) || { queued: 0, running: 0, retry_pending: 0, completed: 0, failed: 0 };
       const pendingCount = Number(sm.queued || 0) + Number(sm.retry_pending || 0);
+      const clearableCount = pendingCount + Number(sm.failed || 0);
       const pillsHtml = '<span class="badge danger">Queued ' + (sm.queued || 0) + '</span>' +
         '<span class="badge warn">Retry ' + (sm.retry_pending || 0) + '</span>' +
         '<span class="badge ok">Synced ' + (sm.completed || 0) + '</span>' +
         '<span class="badge danger">Failed ' + (sm.failed || 0) + '</span>';
-      const rows = (state.jobs || []).map(j =>
-        '<div class="job-row"><div class="job-top"><span class="job-name">' + esc(j.file_name) + '</span>' +
-        '<span class="badge ' + jobStatusTone(j.status) + '">' + esc(j.status) + '</span></div>' +
-        '<div class="job-meta">' + fmtBytes(j.file_size) + ' · ' + (j.telegram_message_id ? ('msg ' + j.telegram_message_id) : 'pending') + ' · tries ' + j.attempt_count + '</div>' +
-        (j.last_error ? '<div class="job-err">' + esc(j.last_error) + '</div>' : '') + '</div>'
-      ).join('');
       body = '<div id="tx-pills" style="display:flex;gap:6px;flex-wrap:wrap">' + pillsHtml + '</div>' +
-        '<div style="display:flex;gap:8px;align-items:center">' +
+        '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
         '<button class="btn primary sm" data-act="upload-pending"' + (pendingCount === 0 ? ' disabled' : '') + '>Upload Pending (' + pendingCount + ')</button>' +
+        '<button class="btn sm" data-act="clear-pending"' + (clearableCount === 0 ? ' disabled' : '') + '>Clear Queue</button>' +
         '<button class="btn sm" data-act="refresh-transfers">Refresh</button>' +
         '<div class="spacer"></div>' +
         '<button class="btn ghost sm" data-act="close-drawer">Close</button></div>' +
         '<div style="display:flex;gap:8px;align-items:center">' +
         '<input id="manual-queue-in" class="input" placeholder="Add file path manually..." value="' + esc(state.manualPath || '') + '">' +
         '<button class="btn sm" data-act="queue-manual">Queue</button></div>' +
-        '<div id="tx-list" style="display:flex;flex-direction:column;gap:8px">' + (rows || '<div class="note">No backup jobs recorded yet.</div>') + '</div>';
+        '<div id="tx-list" style="display:flex;flex-direction:column;gap:8px">' + renderJobRows() + '</div>';
       foot = '';
     } else if (state.drawer === 'autobackup') {
       title = 'Auto-Backup';
@@ -1234,6 +1242,25 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
     if (act === 'stop-stream') { stopStream(); return; }
     if (act === 'open-transfers' || act === 'refresh-transfers') { openTransfers(); return; }
     if (act === 'upload-pending') { doUploadPending(); return; }
+    if (act === 'clear-pending') {
+      const sm = (state.boot && state.boot.summary) || {};
+      const cnt = Number(sm.queued || 0) + Number(sm.retry_pending || 0) + Number(sm.failed || 0);
+      if (!cnt || !window.confirm('Remove ' + cnt + ' queued, retry, and failed job(s)? Completed backups will stay untouched.')) return;
+      try {
+        const r = await api('/api/jobs/clear-pending', { method: 'POST' });
+        toast('Removed ' + r.removed + ' pending/failed job(s).', 'ok');
+        await openTransfers();
+      } catch (e) { toast(e.message, 'danger'); }
+      return;
+    }
+    if (act === 'rm-job') {
+      try {
+        await api('/api/jobs/remove', { method: 'POST', body: { id: btn.dataset.id } });
+        toast('Removed job from queue.', 'ok');
+        await openTransfers();
+      } catch (e) { toast(e.message, 'danger'); }
+      return;
+    }
     if (act === 'queue-manual') { doQueueManualPath(); return; }
     if (act === 'open-auto') { openAutoBackup(); return; }
     if (act === 'open-settings') { openSettings(); return; }
@@ -1394,12 +1421,7 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
               '<span class="badge danger">Failed ' + (sm.failed || 0) + '</span>';
           }
           if (listEl) {
-            listEl.innerHTML = (state.jobs || []).map(j =>
-              '<div class="job-row"><div class="job-top"><span class="job-name">' + esc(j.file_name) + '</span>' +
-              '<span class="badge ' + jobStatusTone(j.status) + '">' + esc(j.status) + '</span></div>' +
-              '<div class="job-meta">' + fmtBytes(j.file_size) + ' · ' + (j.telegram_message_id ? ('msg ' + j.telegram_message_id) : 'pending') + ' · tries ' + j.attempt_count + '</div>' +
-              (j.last_error ? '<div class="job-err">' + esc(j.last_error) + '</div>' : '') + '</div>'
-            ).join('') || '<div class="note">No backup jobs recorded yet.</div>';
+            listEl.innerHTML = renderJobRows();
           }
         } else {
           render();

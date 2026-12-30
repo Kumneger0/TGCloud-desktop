@@ -66,6 +66,8 @@ pub enum GuiMsg {
     RequestBackup
     ExecuteBackup
     RefreshJobs
+    RemoveJob(str)
+    ClearPendingJobs
     EditChannel(ui.FieldChange)
     EditDataDir(ui.FieldChange)
     EditTempDir(ui.FieldChange)
@@ -1709,6 +1711,38 @@ pub fn handle_gui_msg(
             refresh_browser_entries(mut s)
             show_status(mut s, "Job queue refreshed.", .Neutral)
         }
+        .RemoveJob(job_id) => {
+            let store = BackupStore.open(s.state_file) catch {
+                err => {
+                    show_status(mut s, "Failed to open job store: $err", .Danger)
+                    return
+                }
+            }
+            match store.remove_job(job_id) {
+                .Ok(_) => {
+                    load_jobs_into_state(mut s)
+                    refresh_browser_entries(mut s)
+                    show_status(mut s, "Removed queued job '$job_id'.", .Ok)
+                }
+                .Err(err) => show_status(mut s, err, .Danger)
+            }
+        }
+        .ClearPendingJobs => {
+            let store = BackupStore.open(s.state_file) catch {
+                err => {
+                    show_status(mut s, "Failed to open job store: $err", .Danger)
+                    return
+                }
+            }
+            match store.clear_pending_jobs() {
+                .Ok(n) => {
+                    load_jobs_into_state(mut s)
+                    refresh_browser_entries(mut s)
+                    show_status(mut s, "Removed $n pending/failed job(s) (completed backups kept).", .Ok)
+                }
+                .Err(err) => show_status(mut s, err, .Danger)
+            }
+        }
         .EditChannel(c) => { let _ = s.channel_field.apply_change(c) }
         .EditDataDir(c) => { let _ = s.data_dir_field.apply_change(c) }
         .EditTempDir(c) => { let _ = s.temp_dir_field.apply_change(c) }
@@ -2495,6 +2529,12 @@ priv fn draw_job_row(mut v: ui.View<GuiMsg>, idx: u64, job: BackupJob, dark: boo
                 v.text("meta", "${format_bytes(job.file_size)} · $msg_part · tries=${job.attempt_count}", meta_st)
             }
             ui.kit.badge(mut v, "status", badge_label, badge_tone, if dark { .Dark } else { .Light })
+            match job.status {
+                .Queued | .RetryPending | .Failed => {
+                    ui.kit.button(mut v, "rm", "×", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if dark { .Dark } else { .Light }, .RemoveJob(job.id.clone()))
+                }
+                .Completed | .Running => ()
+            }
         }
         if job.last_error is .Some(err_text) {
             v.text("err", err_text, err_st)
@@ -2630,7 +2670,9 @@ priv fn draw_transfers_drawer(s: GuiState, mut v: ui.View<GuiMsg>) {
             ui.kit.badge(mut v, "bf", "Failed ${s.summary.failed}", .Danger, if s.dark_mode { .Dark } else { .Light })
         }
         v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let clearable_count = s.summary.queued + s.summary.retry_pending + s.summary.failed
             ui.kit.button(mut v, "up", if s.busy { "Working..." } else { "Upload Pending ($due_count)" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: s.busy || due_count == 0 }, if s.dark_mode { .Dark } else { .Light }, .RequestBackup)
+            ui.kit.button(mut v, "clr_q", "Clear Queue", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy || clearable_count == 0 }, if s.dark_mode { .Dark } else { .Light }, .ClearPendingJobs)
             ui.kit.button(mut v, "ref", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .RefreshJobs)
             v.space()
             ui.kit.button(mut v, "close", "Close", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .CloseTransfers)
