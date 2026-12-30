@@ -172,7 +172,7 @@ test "list_vault_entries deduplicates completed jobs, marks CloudOnly, and filte
         defer std.r#test.TempDir.close_quiet(move td)
 
         let existing_a = td.join("a.pdf")?
-        std.sys.Fs.write(existing_a, std.bytes.of_str("present"))?
+        std.sys.Fs.write(existing_a, std.bytes.of_str("01234567890123456789"))?
         let missing_c = td.join("c.png")?
 
         let jobs: Vec<BackupJob> = [
@@ -336,4 +336,17 @@ test "list_vault_entries_filtered computes VaultStats and filters categories wit
         assert cloud.len() == 1
         assert cloud[0].name == "gone.png"
     }
+}
+
+test "build_breadcrumbs and parent_dir_of handle Windows drive paths" {
+    let crumbs = build_breadcrumbs("C:\\Users\\alice\\Docs", "C:\\Users\\alice")
+    assert crumbs.len() == 2
+    assert crumbs[0].label == "Home"
+    assert crumbs[1].label == "Docs"
+    let abs_crumbs = build_breadcrumbs("D:\\Media\\Videos", "C:\\Users\\alice")
+    assert abs_crumbs.len() == 3
+    assert abs_crumbs[0].label == "D:"
+    assert abs_crumbs[1].label == "Media"
+    assert abs_crumbs[2].label == "Videos"
+    assert parent_dir_of("C:\\") is .None
 }
