@@ -1399,6 +1399,69 @@ priv fn handle_web_request(
                 .Err(e) => json_err(500, e)
             }
         }
+        // 26: POST /api/vault/sync
+        26 => {
+            let (cfg_opt, _, _, _) = load_web_cfg_and_dirs()
+            let .Some(cfg) = cfg_opt else { return security_headers(json_err(400, "Configure Telegram credentials in Settings first.")) }
+            match run_sync_vault_helper(cfg) {
+                .Ok(rep) => http.Response.json<VaultSyncReport>(200, rep)
+                .Err(e) => json_err(500, e)
+            }
+        }
+        // 27: POST /api/vault/remove (local Vault index only; Telegram untouched)
+        27 => {
+            let body = req.json<WebPathsReq>() catch {
+                http.Answered { answer } => return security_headers(answer)
+            }
+            let (_, _, _, sf) = load_web_cfg_and_dirs()
+            let store = BackupStore.open(sf) catch {
+                err => return security_headers(json_err(500, "Job store error: $err"))
+            }
+            match store.remove_completed_by_paths(body.paths.view_of()) {
+                .Ok(removed) => http.Response.json<WebClearJobsResp>(200, WebClearJobsResp { removed })
+                .Err(e) => json_err(500, e)
+            }
+        }
+        // 28: POST /api/vault/clear (local Vault index only; Telegram untouched)
+        28 => {
+            let (_, _, _, sf) = load_web_cfg_and_dirs()
+            let store = BackupStore.open(sf) catch {
+                err => return security_headers(json_err(500, "Job store error: $err"))
+            }
+            match store.clear_vault_jobs() {
+                .Ok(removed) => http.Response.json<WebClearJobsResp>(200, WebClearJobsResp { removed })
+                .Err(e) => json_err(500, e)
+            }
+        }
+        // 29: POST /api/vault/delete (deletes message on Telegram AND local Vault record)
+        29 => {
+            let body = req.json<WebPathsReq>() catch {
+                http.Answered { answer } => return security_headers(answer)
+            }
+            let (cfg_opt, _, _, sf) = load_web_cfg_and_dirs()
+            let .Some(cfg) = cfg_opt else { return security_headers(json_err(400, "Configure Telegram credentials in Settings first.")) }
+            let store = BackupStore.open(sf) catch {
+                err => return security_headers(json_err(500, "Job store error: $err"))
+            }
+            let jids: Vec<str> = []
+            for j in store.jobs_view() {
+                if j.status is .Completed {
+                    let hit = for p in body.paths {
+                        if j.source_path == p { break true }
+                    } else {
+                        false
+                    }
+                    if hit { jids.push(j.id.clone()) }
+                }
+            }
+            if jids.len() == 0 {
+                return security_headers(json_err(400, "No backed-up files selected."))
+            }
+            match run_delete_jobs_helper(cfg, jids.view_of()) {
+                .Ok(rep) => http.Response.json<VaultDeleteReport>(200, rep)
+                .Err(e) => json_err(500, e)
+            }
+        }
         _ => json_err(404, "Not found")
     }
     security_headers(resp)
@@ -1433,6 +1496,10 @@ pub layer WebApp(st_shared: std.sync.Shared<std.sync.Mutex<WebState>>): http.App
         b.add(.Get, "/api/thumb", 23)?
         b.add(.Post, "/api/jobs/remove", 24)?
         b.add(.Post, "/api/jobs/clear-pending", 25)?
+        b.add(.Post, "/api/vault/sync", 26)?
+        b.add(.Post, "/api/vault/remove", 27)?
+        b.add(.Post, "/api/vault/clear", 28)?
+        b.add(.Post, "/api/vault/delete", 29)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

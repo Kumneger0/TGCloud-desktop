@@ -917,3 +917,167 @@ pub fn run_restore_helper(
     }
     .Ok(dest_path.clone())
 }
+
+/// Summary returned after syncing the local Vault index against Telegram messages.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VaultSyncReport {
+    pub checked: u64
+    pub removed: u64
+    pub kept: u64
+}
+
+/// Summary returned after deleting backed-up files from Telegram and the local Vault index.
+@derive(Eq, Show, std.Json)
+pub struct VaultDeleteReport {
+    pub deleted: u64
+    pub failed: u64
+    pub last_error: Option<str> = .None
+}
+
+/// Checks every completed Vault job against Telegram via TDLib `getMessages` and prunes
+/// records whose channel message no longer exists (deleted on Telegram or history cleared).
+pub fn sync_vault_with_telegram(
+    cfg: AppConfig,
+) -> Result<VaultSyncReport, str> needs { TdJson, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let store = BackupStore.open(cfg.state_file) catch {
+        StateError.Io { message } | StateError.CorruptState { message } => return .Err(message)
+        StateError.JobNotFound { job_id } => return .Err("job not found: $job_id")
+    }
+    let chat_id = std.num.parse_i64(cfg.channel_id.trim()) catch {
+        std.Malformed { .. } | std.Overflow => return .Err("Invalid channel ID '${cfg.channel_id}' (expected numeric -100...).")
+    }
+    let job_ids: Vec<str> = []
+    let msg_ids: Vec<i64> = []
+    for j in store.jobs_view() {
+        if j.status is .Completed {
+            if j.telegram_message_id is .Some(mid) && mid > 0 {
+                job_ids.push(j.id.clone())
+                msg_ids.push(mid)
+            }
+        }
+    }
+    if job_ids.len() == 0 {
+        return .Ok(VaultSyncReport { checked: 0, removed: 0, kept: 0 })
+    }
+
+    let stamp = "${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let session_root = std.path.join(cfg.server.temp_dir, "tdlib-sync-$stamp")
+    let db_dir = std.path.join(session_root, "db")
+    let files_dir = std.path.join(session_root, "files")
+    let td = TdStreamClient.open(
+        cfg.server.api_id,
+        cfg.server.api_hash,
+        cfg.bot_token,
+        db_dir,
+        files_dir,
+        20_000,
+    ) catch {
+        err => {
+            cleanup_temp_tree(session_root)
+            return .Err("TDLib open failed: $err")
+        }
+    }
+    let loaded = td.ensure_chat_loaded(chat_id, 15_000) catch {
+        err => {
+            td.close()
+            cleanup_temp_tree(session_root)
+            return .Err("Failed to load Telegram channel: $err")
+        }
+    }
+    let _ = loaded
+    let exists_vec = td.check_messages_exist(chat_id, msg_ids.view_of(), 25_000) catch {
+        err => {
+            td.close()
+            cleanup_temp_tree(session_root)
+            return .Err("Failed to check messages on Telegram: $err")
+        }
+    }
+    td.close()
+    cleanup_temp_tree(session_root)
+
+    let missing_ids: Vec<str> = []
+    for i in 0..job_ids.len() {
+        let alive = if i < exists_vec.len() { exists_vec[i] } else { true }
+        if !alive {
+            missing_ids.push(job_ids[i].clone())
+        }
+    }
+    let checked = job_ids.len()
+    let removed = store.remove_jobs_by_ids(missing_ids.view_of())?
+    let kept = if checked >= removed { checked - removed } else { 0 }
+    .Ok(VaultSyncReport { checked, removed, kept })
+}
+
+/// Runs `<self_exe> sync --json` with env-only credentials.
+pub fn run_sync_vault_helper(
+    cfg: AppConfig,
+) -> Result<VaultSyncReport, str> needs { std.sys.Process, std.sys.Env } {
+    let self_exe = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to locate tgcloud executable: $kind")
+    }
+    let env_entries = build_tgcloud_child_env(cfg)
+    let cmd = std.sys.Command {
+        program: self_exe
+        args: ["sync", "--json"]
+        cwd: ""
+        env: .Some(move env_entries)
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 120_000_000_000
+        raw_win_args: .None
+    }
+    let secrets: Vec<str> = [cfg.server.api_hash.expose().to_owned(), cfg.bot_token.expose().to_owned()]
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            return .Err(redact_secrets(output.stderr.trim(), secrets.view_of()))
+        }
+        std.sys.IoError { kind, .. } => {
+            return .Err("failed to run sync helper: $kind")
+        }
+    }
+    let report = std.json.decode<VaultSyncReport>(out.stdout.trim()) catch {
+        std.json.Bad { .. } => return .Err("invalid sync response")
+    }
+    .Ok(report)
+}
+
+/// Runs `<self_exe> delete --json <job_id>...` with env-only credentials.
+pub fn run_delete_jobs_helper(
+    cfg: AppConfig,
+    job_ids: [str],
+) -> Result<VaultDeleteReport, str> needs { std.sys.Process, std.sys.Env } {
+    if job_ids.len == 0 {
+        return .Ok(VaultDeleteReport { deleted: 0, failed: 0, last_error: .None })
+    }
+    let self_exe = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to locate tgcloud executable: $kind")
+    }
+    let env_entries = build_tgcloud_child_env(cfg)
+    let args: Vec<str> = ["delete", "--json"]
+    for jid in job_ids {
+        args.push(jid.clone())
+    }
+    let cmd = std.sys.Command {
+        program: self_exe
+        args: move args
+        cwd: ""
+        env: .Some(move env_entries)
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 120_000_000_000
+        raw_win_args: .None
+    }
+    let secrets: Vec<str> = [cfg.server.api_hash.expose().to_owned(), cfg.bot_token.expose().to_owned()]
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            return .Err(redact_secrets(output.stderr.trim(), secrets.view_of()))
+        }
+        std.sys.IoError { kind, .. } => {
+            return .Err("failed to run delete helper: $kind")
+        }
+    }
+    let report = std.json.decode<VaultDeleteReport>(out.stdout.trim()) catch {
+        std.json.Bad { .. } => return .Err("invalid delete response")
+    }
+    .Ok(report)
+}

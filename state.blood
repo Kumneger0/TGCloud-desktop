@@ -258,6 +258,34 @@ pub fn BackupStore.open(path: str) -> BackupStore needs { std.sys.Fs, std.sys.Cl
     store
 }
 
+/// Reloads the persisted job state from disk so concurrent queue removals
+/// (such as Clear Queue in the UI) are never overwritten by a stale in-memory batch.
+pub fn BackupStore.reload(mut s: BackupStore) needs { std.sys.Fs } fails { StateError } {
+    let exists = (try std.sys.Fs.exists(s.path)).ok() ?? false
+    if !exists {
+        return
+    }
+    let raw = std.sys.Fs.read_text(s.path) catch {
+        std.sys.IoError { kind, path: err_path } => fail StateError.Io {
+            message: "failed to reload state file '$err_path': $kind"
+        }
+        std.Malformed { .. } => fail StateError.CorruptState {
+            message: "state file '${s.path}' is not valid UTF-8"
+        }
+    }
+    let state = std.json.decode<BackupState>(raw) catch {
+        std.json.Bad { .. } => fail StateError.CorruptState {
+            message: "state file '${s.path}' contains invalid JSON"
+        }
+    }
+    if state.schema_version != 1 {
+        fail StateError.CorruptState {
+            message: "unsupported backup state schema_version ${state.schema_version}"
+        }
+    }
+    s.state = state
+}
+
 /// Durably saves the backup state using atomic write + `fsync` + rename.
 pub fn BackupStore.save(s: BackupStore) needs { std.sys.Fs } fails { StateError } {
     let parent_opt: Option<str> = (try std.path.parent(s.path)).ok()
@@ -522,6 +550,126 @@ pub fn BackupStore.clear_pending_jobs(
             .Completed | .Running => {
                 kept.push(job.clone())
             }
+        }
+    }
+    if removed == 0 {
+        return .Ok(0)
+    }
+    s.state.jobs = kept
+    s.save() catch {
+        StateError.Io { message } | StateError.CorruptState { message } => return .Err(message)
+        StateError.JobNotFound { job_id: jid } => return .Err("Job '$jid' not found.")
+    }
+    .Ok(removed)
+}
+
+/// Removes a single completed job record from the local Vault index without deleting on Telegram.
+pub fn BackupStore.remove_vault_job(
+    mut s: BackupStore,
+    job_id: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let kept: Vec<BackupJob> = []
+    let found = false
+    for job in s.state.jobs {
+        if job.id == job_id {
+            match job.status {
+                .Completed => {
+                    found = true
+                    continue
+                }
+                .Running => return .Err("Cannot remove a job that is currently uploading.")
+                _ => return .Err("Job '$job_id' is not a completed Vault backup.")
+            }
+        }
+        kept.push(job.clone())
+    }
+    if !found {
+        return .Err("Job '$job_id' not found.")
+    }
+    s.state.jobs = kept
+    s.save() catch {
+        StateError.Io { message } | StateError.CorruptState { message } => return .Err(message)
+        StateError.JobNotFound { job_id: jid } => return .Err("Job '$jid' not found.")
+    }
+    .Ok(true)
+}
+
+/// Removes all completed jobs matching any path in `paths` from the local Vault index.
+pub fn BackupStore.remove_completed_by_paths(
+    mut s: BackupStore,
+    paths: [str],
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let kept: Vec<BackupJob> = []
+    let removed: u64 = 0
+    for job in s.state.jobs {
+        let hit = if job.status is .Completed {
+            for p in paths {
+                if job.source_path == p { break true }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if hit {
+            removed += 1
+        } else {
+            kept.push(job.clone())
+        }
+    }
+    if removed == 0 {
+        return .Ok(0)
+    }
+    s.state.jobs = kept
+    s.save() catch {
+        StateError.Io { message } | StateError.CorruptState { message } => return .Err(message)
+        StateError.JobNotFound { job_id: jid } => return .Err("Job '$jid' not found.")
+    }
+    .Ok(removed)
+}
+
+/// Removes all completed jobs matching any ID in `ids` from the local Vault index.
+pub fn BackupStore.remove_jobs_by_ids(
+    mut s: BackupStore,
+    ids: [str],
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let kept: Vec<BackupJob> = []
+    let removed: u64 = 0
+    for job in s.state.jobs {
+        let hit = for id in ids {
+            if job.id == id { break true }
+        } else {
+            false
+        }
+        if hit && !(job.status is .Running) {
+            removed += 1
+        } else {
+            kept.push(job.clone())
+        }
+    }
+    if removed == 0 {
+        return .Ok(0)
+    }
+    s.state.jobs = kept
+    s.save() catch {
+        StateError.Io { message } | StateError.CorruptState { message } => return .Err(message)
+        StateError.JobNotFound { job_id: jid } => return .Err("Job '$jid' not found.")
+    }
+    .Ok(removed)
+}
+
+/// Clears all completed backup records from the local Vault index without deleting on Telegram.
+/// Pending, retry-pending, failed, and running jobs are preserved.
+pub fn BackupStore.clear_vault_jobs(
+    mut s: BackupStore,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let kept: Vec<BackupJob> = []
+    let removed: u64 = 0
+    for job in s.state.jobs {
+        if job.status is .Completed {
+            removed += 1
+        } else {
+            kept.push(job.clone())
         }
     }
     if removed == 0 {

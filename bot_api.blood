@@ -129,6 +129,12 @@ priv struct SendMessagePayload {
 }
 
 @derive(std.Json)
+priv struct DeleteMessagePayload {
+    chat_id: str
+    message_id: i64
+}
+
+@derive(std.Json)
 priv struct SendDocumentPayload {
     chat_id: str
     document: str
@@ -481,6 +487,29 @@ pub fn send_message(
             detail: "sendMessage response is missing message_id or chat.id"
         }
     }
+}
+
+/// Calls `deleteMessage` on the Local Bot API server.
+/// Returns `true` when deleted or when Telegram reports the message is already gone.
+pub fn delete_message(
+    endpoint: LocalEndpoint,
+    bot_token: std.Redacted<str>,
+    chat_id: str,
+    message_id: i64,
+    timeout_ms: u64 = 15_000,
+) -> bool needs { http.Client } fails { BotApiError } {
+    let payload = std.json.encode(DeleteMessagePayload { chat_id: chat_id.clone(), message_id })
+    let _ = execute_json_post(endpoint, bot_token, "deleteMessage", payload, timeout_ms) catch {
+        BotApiError.BadRequest { description } => {
+            let low = ascii_lower_str(description)
+            if low.contains("message to delete not found") || low.contains("message identifier is not specified") {
+                return true
+            }
+            fail BotApiError.BadRequest { description }
+        }
+        other => fail other
+    }
+    true
 }
 
 /// Uploads a local file via `sendDocument` using the Local Bot API server's

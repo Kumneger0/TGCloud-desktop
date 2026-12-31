@@ -312,6 +312,122 @@ pub fn TdStreamClient.download_range(
     wait_for_file_response(c, extra, timeout_ms)?
 }
 
+/// Builds the JSON payload for `getChat` (needed before `getMessages` when chat info DB is disabled).
+pub fn build_get_chat_json(chat_id: i64, extra: str) -> str {
+    "{\"@type\":\"getChat\",\"chat_id\":$chat_id,\"@extra\":${json_q(extra)}}"
+}
+
+/// Builds the JSON payload for `getMessages` using TDLib internal message IDs (`bot_api_id * 1_048_576`).
+pub fn build_get_messages_json(chat_id: i64, bot_msg_ids: [i64], extra: str) -> str {
+    let ids = "["
+    for i in 0..bot_msg_ids.len {
+        if i > 0 { ids.push(",") }
+        let td_id = bot_msg_ids[i] * 1_048_576i64
+        ids.push("$td_id")
+    }
+    ids.push("]")
+    "{\"@type\":\"getMessages\",\"chat_id\":$chat_id,\"message_ids\":$ids,\"@extra\":${json_q(extra)}}"
+}
+
+/// Parses a TDLib `messages` response into a boolean existence vector (`false` for `null` entries).
+pub fn parse_td_messages_exists(raw: str) -> Vec<bool> fails { TdError } {
+    let out: Vec<bool> = []
+    try {
+        let msgs = std.json.Cursor.new(std.bytes.of_str(raw)).field("messages")?
+        while msgs.next_elem()? is .Some(elem) {
+            let exists = !(elem.kind()? is .Null)
+            out.push(exists)
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => fail TdError.InvalidJson {
+            detail: "invalid TDLib messages response"
+        }
+    }
+}
+
+/// Ensures TDLib knows about `chat_id` before querying its messages.
+pub fn TdStreamClient.ensure_chat_loaded(
+    mut c: TdStreamClient,
+    chat_id: i64,
+    timeout_ms: u64 = 15_000,
+) needs { TdJson, std.sys.Clock } fails { TdError } {
+    let extra = "req-${c.next_extra}"
+    c.next_extra += 1
+    let req = build_get_chat_json(chat_id, extra)
+    td_send_json(c.client_id, req, c.secrets.view_of())?
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            fail TdError.Timeout { detail: "TDLib getChat timed out after ${timeout_ms}ms" }
+        }
+        let msg_opt = td_receive_json(0.25)
+        let .Some(msg) = msg_opt else { continue }
+        if parse_td_client_id(msg) is .Some(cid) && cid != c.client_id { continue }
+        if (parse_td_extra(msg) ?? "") != extra { continue }
+        let kind = parse_td_type(msg) ?? ""
+        if kind == "error" {
+            let (code, emsg) = parse_td_error(msg, c.secrets.view_of())
+            fail TdError.RequestFailed { code, message: emsg }
+        }
+        if kind == "chat" {
+            return
+        }
+    }
+}
+
+/// Checks whether each Bot API `message_id` still exists in `chat_id` via TDLib `getMessages`.
+pub fn TdStreamClient.check_messages_exist(
+    mut c: TdStreamClient,
+    chat_id: i64,
+    bot_msg_ids: [i64],
+    timeout_ms: u64 = 20_000,
+) -> Vec<bool> needs { TdJson, std.sys.Clock } fails { TdError } {
+    let out: Vec<bool> = []
+    if bot_msg_ids.len == 0 {
+        return out
+    }
+    let chunk_start: u64 = 0
+    while chunk_start < bot_msg_ids.len {
+        let chunk_end = chunk_start + 50
+        if chunk_end > bot_msg_ids.len {
+            chunk_end = bot_msg_ids.len
+        }
+        let slice: [i64] = bot_msg_ids[chunk_start..chunk_end]
+        let extra = "req-${c.next_extra}"
+        c.next_extra += 1
+        let req = build_get_messages_json(chat_id, slice, extra)
+        td_send_json(c.client_id, req, c.secrets.view_of())?
+        let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000
+        let batch_res: Vec<bool> = []
+        let got_reply = false
+        while !got_reply {
+            if std.sys.Clock.now() >= deadline_ns {
+                fail TdError.Timeout { detail: "TDLib getMessages timed out after ${timeout_ms}ms" }
+            }
+            let msg_opt = td_receive_json(0.25)
+            let .Some(msg) = msg_opt else { continue }
+            if parse_td_client_id(msg) is .Some(cid) && cid != c.client_id { continue }
+            if (parse_td_extra(msg) ?? "") != extra { continue }
+            let kind = parse_td_type(msg) ?? ""
+            if kind == "error" {
+                let (code, emsg) = parse_td_error(msg, c.secrets.view_of())
+                fail TdError.RequestFailed { code, message: emsg }
+            }
+            if kind == "messages" {
+                batch_res = parse_td_messages_exists(msg)?
+                got_reply = true
+            }
+        }
+        for i in 0..slice.len {
+            let exists = if i < batch_res.len() { batch_res[i] } else { true }
+            out.push(exists)
+        }
+        chunk_start = chunk_end
+    }
+    out
+}
+
 /// Closes the TDLib client cleanly and waits briefly for `authorizationStateClosed`.
 pub fn TdStreamClient.close(move c: TdStreamClient) needs { TdJson, std.sys.Clock } {
     let TdStreamClient { client_id, secrets, .. } = move c

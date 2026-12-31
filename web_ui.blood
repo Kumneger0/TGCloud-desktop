@@ -160,6 +160,8 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .badge.warn { background: var(--warn-soft); color: var(--warn); }
 .badge.danger { background: var(--danger-soft); color: var(--danger); }
 .badge.accent { background: var(--accent-soft); color: var(--accent); }
+.btn.danger { background: var(--danger-soft); color: var(--danger); border-color: rgba(220,38,38,0.35); }
+.btn.danger:hover { filter: brightness(1.06); }
 
 /* Workspace layout */
 .workspace { display: flex; flex: 1; min-height: 0; }
@@ -895,10 +897,15 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
     const watchBtn = state.view === 'local' && state.currentDir ? (isWatched
       ? '<span class="badge ok">Auto-Backed Up</span>'
       : '<button class="btn ghost sm" data-act="watch-here">+ Auto-Backup</button>') : '';
+    const vaultBtns = state.view === 'vault'
+      ? '<button class="btn ghost sm" ' + (state.busy ? 'disabled' : '') + ' data-act="vault-sync" title="Check Telegram and prune deleted files">Sync</button>' +
+        '<button class="btn ghost sm" ' + (state.busy ? 'disabled' : '') + ' data-act="vault-clear" title="Clear local Vault index only (Telegram messages untouched)">Clear Vault</button>'
+      : '';
     return '<div class="crumbs-row">' +
       '<button class="icon-btn" title="Up" ' + (canUp ? '' : 'disabled') + ' data-act="nav-up">' + ICONS.up + '</button>' +
       '<div class="crumbs">' + body + '</div><div class="spacer"></div>' +
       watchBtn +
+      vaultBtns +
       '<button class="btn ghost sm" ' + (state.busy ? 'disabled' : '') + ' data-act="add-files">Add Files...</button>' +
       '<button class="btn ghost sm" data-act="refresh">' + ICONS.refresh + ' Refresh</button></div>';
   }
@@ -1032,7 +1039,9 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
       '<div class="spacer"></div>' +
       '<button class="btn ghost sm" data-act="clear-sel">Clear</button>' +
       (restorePrimary
-        ? '<button class="btn sm" ' + (restorable ? '' : 'disabled') + ' data-act="restore-orig">Restore to Original</button>' +
+        ? '<button class="btn sm" ' + (restorable ? '' : 'disabled') + ' data-act="vault-remove-sel" title="Remove from local Vault index only">Remove</button>' +
+          '<button class="btn danger sm" ' + (restorable ? '' : 'disabled') + ' data-act="vault-delete-sel" title="Delete from Telegram and local Vault">Delete</button>' +
+          '<button class="btn sm" ' + (restorable ? '' : 'disabled') + ' data-act="restore-orig">Restore to Original</button>' +
           '<button class="btn primary sm" ' + (restorable ? '' : 'disabled') + ' data-act="restore-dir">Restore to Folder…</button>'
         : (restorable ? '<button class="btn sm" data-act="restore-dir">Restore to Folder…</button>' : '') +
           '<button class="btn primary sm" data-act="backup-sel">Back Up to Telegram</button>') +
@@ -1073,6 +1082,8 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
         (e.has_backup ? '<button class="btn ' + (isCloudOnly ? '' : 'primary ') + 'sm" data-act="pv-restore-dir">Restore to…</button>' : '') +
         (isCloudOnly && e.category === 'image' && e.has_backup ? '<button class="btn sm" data-act="pv-load-img">Load Image</button>' : '') +
         (isCloudOnly && isMedia && e.has_backup ? '<button class="btn sm" data-act="pv-stream">Stream</button>' : '') +
+        (e.has_backup ? '<button class="btn sm" data-act="pv-vault-remove" title="Remove from local Vault only">Remove</button>' : '') +
+        (e.has_backup ? '<button class="btn danger sm" data-act="pv-vault-delete" title="Delete from Telegram and local Vault">Delete</button>' : '') +
         '<div class="spacer"></div><button class="btn ghost sm" data-act="close-drawer">Close</button>';
     } else if (state.drawer === 'transfers') {
       title = 'Transfers & Queue';
@@ -1258,6 +1269,54 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
     if (act === 'restore-dir') { doRestore(Array.from(state.selected), true); return; }
     if (act === 'pv-restore-orig' && state.preview) { doRestore([state.preview.path], false); return; }
     if (act === 'pv-restore-dir' && state.preview) { doRestore([state.preview.path], true); return; }
+    if (act === 'vault-sync') {
+      state.busy = 'Syncing Vault...'; render();
+      try {
+        const r = await api('/api/vault/sync', { method: 'POST' });
+        toast('Synced: checked ' + r.checked + ', removed ' + r.removed + ' deleted, kept ' + r.kept + '.', 'ok');
+        state.selected.clear();
+        await refreshView();
+      } catch (e) { toast(e.message, 'danger'); }
+      state.busy = ''; render(); return;
+    }
+    if (act === 'vault-clear') {
+      if (!window.confirm('Clear all completed records from the local Vault index? Files already on Telegram will NOT be deleted.')) return;
+      try {
+        const r = await api('/api/vault/clear', { method: 'POST' });
+        toast('Cleared ' + r.removed + ' local Vault record(s).', 'ok');
+        state.selected.clear();
+        await refreshView();
+      } catch (e) { toast(e.message, 'danger'); }
+      return;
+    }
+    if (act === 'vault-remove-sel' || act === 'pv-vault-remove') {
+      const paths = act === 'pv-vault-remove' && state.preview ? [state.preview.path] : Array.from(state.selected);
+      if (!paths.length) return;
+      if (!window.confirm('Remove ' + paths.length + ' record(s) from the local Vault index? Messages on Telegram will NOT be deleted.')) return;
+      try {
+        const r = await api('/api/vault/remove', { method: 'POST', body: { paths } });
+        toast('Removed ' + r.removed + ' local Vault record(s).', 'ok');
+        state.selected.clear();
+        if (act === 'pv-vault-remove') closeDrawer();
+        await refreshView();
+      } catch (e) { toast(e.message, 'danger'); }
+      return;
+    }
+    if (act === 'vault-delete-sel' || act === 'pv-vault-delete') {
+      const paths = act === 'pv-vault-delete' && state.preview ? [state.preview.path] : Array.from(state.selected);
+      if (!paths.length) return;
+      if (!window.confirm('Delete ' + paths.length + ' file(s) from Telegram AND remove them from your Vault? Local files on disk are kept.')) return;
+      state.busy = 'Deleting from Telegram...'; render();
+      try {
+        const r = await api('/api/vault/delete', { method: 'POST', body: { paths } });
+        if (r.failed > 0) toast('Deleted ' + r.deleted + ', failed ' + r.failed + (r.last_error ? ': ' + r.last_error : ''), r.deleted > 0 ? 'warn' : 'danger');
+        else toast('Deleted ' + r.deleted + ' file(s) from Telegram & Vault.', 'ok');
+        state.selected.clear();
+        if (act === 'pv-vault-delete') closeDrawer();
+        await refreshView();
+      } catch (e) { toast(e.message, 'danger'); }
+      state.busy = ''; render(); return;
+    }
     if (act === 'pv-stream' && state.preview) { startStream(state.preview); return; }
     if (act === 'pv-load-img' && state.preview) {
       state.busy = 'Loading preview...'; render();

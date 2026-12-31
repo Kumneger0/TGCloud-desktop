@@ -12,7 +12,11 @@ priv fn print_usage() needs { std.sys.Stdio } {
           tgcloud status              Check bundled Local Bot API binary and job queue summary
           tgcloud verify              Start Local Bot API server, verify bot token & channel, stop
           tgcloud backup <file>...    Enqueue files and upload them via the Local Bot API server
-          tgcloud jobs                List persisted backup jobs and Telegram message IDs
+          tgcloud jobs [remove <id>|clear-pending|remove-vault <id>|clear-vault]
+                                      Inspect or manage backup queue and local Vault records
+          tgcloud sync [--json]       Check Telegram channel and prune deleted Vault records
+          tgcloud delete [--json] <job_id>...
+                                      Delete backed-up messages from Telegram and local Vault
           tgcloud restore <job_id>... [--to <dir>]
                                       Restore one or more backed-up files (SHA-256 verified)
           tgcloud stream <job_id>     Stream a backed-up video/audio from Telegram into mpv
@@ -36,6 +40,114 @@ priv fn print_usage() needs { std.sys.Stdio } {
         The Local Bot API server binds strictly to 127.0.0.1 and never falls back to api.telegram.org.
         """
     std.sys.Stdio.write_out("$text\n") ?? ()
+}
+
+priv fn cmd_sync(args: [str]) -> u8 needs { TdJson, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let as_json = false
+    for a in args {
+        if a == "--json" { as_json = true }
+    }
+    let cfg = load_app_config(.Some("config.toml"), .Some(".env")) catch {
+        err => {
+            std.sys.Stdio.eprintln("configuration error: $err")
+            return 1
+        }
+    }
+    let report = match sync_vault_with_telegram(cfg) {
+        .Ok(r) => r
+        .Err(err) => {
+            std.sys.Stdio.eprintln("$err")
+            return 1
+        }
+    }
+    if as_json {
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? ()
+    } else {
+        std.sys.Stdio.write_out("synced with Telegram: checked=${report.checked} removed=${report.removed} kept=${report.kept}\n") ?? ()
+    }
+    0
+}
+
+priv fn cmd_delete(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio, http.Client, std.Log } {
+    let as_json = false
+    let job_ids: Vec<str> = []
+    for a in args {
+        if a == "--json" {
+            as_json = true
+        } else {
+            job_ids.push(a.clone())
+        }
+    }
+    if job_ids.len() == 0 {
+        std.sys.Stdio.eprintln("delete requires at least one <job_id>")
+        return 2
+    }
+    let cfg = load_app_config(.Some("config.toml"), .Some(".env")) catch {
+        err => {
+            std.sys.Stdio.eprintln("configuration error: $err")
+            return 1
+        }
+    }
+    let store = BackupStore.open(cfg.state_file) catch {
+        err => {
+            std.sys.Stdio.eprintln("failed to open job store: $err")
+            return 1
+        }
+    }
+    let shutdown_ms = cfg.server.shutdown_timeout_ms
+    let manager = LocalBotApiManager.new(move cfg.server)
+    defer manager.close(shutdown_ms)
+    let ep = manager.start() catch {
+        err => {
+            std.sys.Stdio.eprintln("Local Bot API failed to start: $err")
+            return 1
+        }
+    }
+    let deleted_ids: Vec<str> = []
+    let failed: u64 = 0
+    let last_err: Option<str> = .None
+    for jid in job_ids {
+        let job = store.job_by_id(jid) catch {
+            err => {
+                failed += 1
+                last_err = .Some("$err")
+                continue
+            }
+        }
+        let .Some(mid) = job.telegram_message_id else {
+            failed += 1
+            last_err = .Some("job '$jid' has no Telegram message_id")
+            continue
+        }
+        let ok = delete_message(ep, cfg.bot_token, job.chat_id, mid, 15_000) catch {
+            err => {
+                failed += 1
+                last_err = .Some("$err")
+                false
+            }
+        }
+        if ok {
+            deleted_ids.push(jid.clone())
+        }
+    }
+    let removed = match store.remove_jobs_by_ids(deleted_ids.view_of()) {
+        .Ok(n) => n
+        .Err(err) => {
+            failed += 1
+            last_err = .Some(err)
+            0u64
+        }
+    }
+    let report = VaultDeleteReport { deleted: removed, failed, last_error: last_err }
+    if as_json {
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? ()
+    } else {
+        std.sys.Stdio.write_out("deleted ${report.deleted} file(s) from Telegram & local Vault (failed=${report.failed})\n") ?? ()
+        if report.last_error is .Some(em) {
+            std.sys.Stdio.eprintln("error: $em")
+        }
+    }
+    if failed > 0 && removed == 0 { 1 } else { 0 }
 }
 
 priv fn cmd_status() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
@@ -145,7 +257,35 @@ priv fn cmd_jobs(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
                 }
             }
         }
-        std.sys.Stdio.eprintln("unknown jobs subcommand '${args[0]}' (use: jobs [remove <job_id>|clear-pending])")
+        if args[0] == "clear-vault" {
+            match store.clear_vault_jobs() {
+                .Ok(n) => {
+                    std.sys.Stdio.write_out("removed $n completed Vault record(s) (Telegram messages untouched)\n") ?? ()
+                    return 0
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("failed to clear Vault index: $e")
+                    return 1
+                }
+            }
+        }
+        if args[0] == "remove-vault" {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: tgcloud jobs remove-vault <job_id>")
+                return 2
+            }
+            match store.remove_vault_job(args[1]) {
+                .Ok(_) => {
+                    std.sys.Stdio.write_out("removed Vault record ${args[1]} (Telegram message untouched)\n") ?? ()
+                    return 0
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("failed to remove Vault record: $e")
+                    return 1
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("unknown jobs subcommand '${args[0]}' (use: jobs [remove <job_id>|clear-pending|remove-vault <job_id>|clear-vault])")
         return 2
     }
     let jobs = store.jobs_view()
@@ -846,6 +986,8 @@ pub fn main() -> u8 {
             "status" => cmd_status()
             "verify" => cmd_verify()
             "jobs" => cmd_jobs(args.view_of()[1..])
+            "sync" => cmd_sync(args.view_of()[1..])
+            "delete" => cmd_delete(args.view_of()[1..])
             "backup" => cmd_backup(args.view_of()[1..])
             "stream-serve" => cmd_stream_serve(args.view_of()[1..])
             "fetch-preview" => cmd_fetch_preview(args.view_of()[1..])

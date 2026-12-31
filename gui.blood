@@ -67,6 +67,15 @@ pub enum GuiMsg {
     RefreshJobs
     RemoveJob(str)
     ClearPendingJobs
+    RequestSyncVault
+    ExecuteSyncVault
+    ClearVaultIndex
+    RemoveSelectedFromVault
+    RemovePreviewFromVault
+    RequestDeleteSelectedFromTelegram
+    ExecuteDeleteSelectedFromTelegram
+    RequestDeletePreviewFromTelegram
+    ExecuteDeletePreviewFromTelegram
     EditChannel(ui.FieldChange)
     EditDataDir(ui.FieldChange)
     EditTempDir(ui.FieldChange)
@@ -1692,6 +1701,143 @@ pub fn handle_gui_msg(
                 .Err(err) => show_status(mut s, err, .Danger)
             }
         }
+        .RequestSyncVault => {
+            if s.busy { return }
+            s.busy = true
+            s.server_status = "Syncing..."
+            show_status(mut s, "Checking Telegram channel for deleted messages...", .Accent)
+            cmds.after(std.time.Duration { ns: 20_000_000 }, .ExecuteSyncVault)
+        }
+        .ExecuteSyncVault => {
+            s.busy = false
+            s.server_status = "Idle"
+            let cfg = build_config_from_gui(s) catch {
+                err => { show_status(mut s, format_config_error(err), .Danger); return }
+            }
+            match run_sync_vault_helper(cfg) {
+                .Ok(rep) => {
+                    load_jobs_into_state(mut s)
+                    s.selected_paths = []
+                    refresh_browser_entries(mut s)
+                    show_status(mut s, "Synced Vault: checked ${rep.checked}, removed ${rep.removed} deleted, kept ${rep.kept}.", .Ok)
+                }
+                .Err(err) => show_status(mut s, "Vault sync failed: $err", .Danger)
+            }
+        }
+        .ClearVaultIndex => {
+            let store = BackupStore.open(s.state_file) catch {
+                err => { show_status(mut s, "Failed to open job store: $err", .Danger); return }
+            }
+            match store.clear_vault_jobs() {
+                .Ok(n) => {
+                    load_jobs_into_state(mut s)
+                    s.selected_paths = []
+                    refresh_browser_entries(mut s)
+                    show_status(mut s, "Cleared $n local Vault record(s) (Telegram messages untouched).", .Ok)
+                }
+                .Err(err) => show_status(mut s, err, .Danger)
+            }
+        }
+        .RemoveSelectedFromVault => {
+            let store = BackupStore.open(s.state_file) catch {
+                err => { show_status(mut s, "Failed to open job store: $err", .Danger); return }
+            }
+            match store.remove_completed_by_paths(s.selected_paths.view_of()) {
+                .Ok(n) => {
+                    load_jobs_into_state(mut s)
+                    s.selected_paths = []
+                    refresh_browser_entries(mut s)
+                    show_status(mut s, "Removed $n record(s) from local Vault (Telegram untouched).", .Ok)
+                }
+                .Err(err) => show_status(mut s, err, .Danger)
+            }
+        }
+        .RemovePreviewFromVault => {
+            let store = BackupStore.open(s.state_file) catch {
+                err => { show_status(mut s, "Failed to open job store: $err", .Danger); return }
+            }
+            let single: Vec<str> = [s.preview_path.clone()]
+            match store.remove_completed_by_paths(single.view_of()) {
+                .Ok(_) => {
+                    s.preview_open = false
+                    load_jobs_into_state(mut s)
+                    refresh_browser_entries(mut s)
+                    show_status(mut s, "Removed record from local Vault (Telegram untouched).", .Ok)
+                }
+                .Err(err) => show_status(mut s, err, .Danger)
+            }
+        }
+        .RequestDeleteSelectedFromTelegram => {
+            if s.busy || s.selected_paths.len() == 0 { return }
+            s.busy = true
+            s.server_status = "Deleting..."
+            show_status(mut s, "Deleting selected file(s) from Telegram...", .Accent)
+            cmds.after(std.time.Duration { ns: 20_000_000 }, .ExecuteDeleteSelectedFromTelegram)
+        }
+        .ExecuteDeleteSelectedFromTelegram => {
+            s.busy = false
+            s.server_status = "Idle"
+            let cfg = build_config_from_gui(s) catch {
+                err => { show_status(mut s, format_config_error(err), .Danger); return }
+            }
+            let jids: Vec<str> = []
+            for p in s.selected_paths {
+                if find_latest_completed_job(s, p) is .Some(j) {
+                    jids.push(j.id.clone())
+                }
+            }
+            if jids.len() == 0 {
+                show_status(mut s, "No backed-up files selected.", .Warn)
+                return
+            }
+            match run_delete_jobs_helper(cfg, jids.view_of()) {
+                .Ok(rep) => {
+                    load_jobs_into_state(mut s)
+                    s.selected_paths = []
+                    refresh_browser_entries(mut s)
+                    if rep.failed > 0 {
+                        let em = rep.last_error ?? "unknown error"
+                        show_status(mut s, "Deleted ${rep.deleted}, failed ${rep.failed}: $em", if rep.deleted > 0 { .Warn } else { .Danger })
+                    } else {
+                        show_status(mut s, "Deleted ${rep.deleted} file(s) from Telegram & Vault.", .Ok)
+                    }
+                }
+                .Err(err) => show_status(mut s, "Delete failed: $err", .Danger)
+            }
+        }
+        .RequestDeletePreviewFromTelegram => {
+            if s.busy { return }
+            s.busy = true
+            s.server_status = "Deleting..."
+            show_status(mut s, "Deleting '${s.preview_title}' from Telegram...", .Accent)
+            cmds.after(std.time.Duration { ns: 20_000_000 }, .ExecuteDeletePreviewFromTelegram)
+        }
+        .ExecuteDeletePreviewFromTelegram => {
+            s.busy = false
+            s.server_status = "Idle"
+            let cfg = build_config_from_gui(s) catch {
+                err => { show_status(mut s, format_config_error(err), .Danger); return }
+            }
+            let .Some(job) = find_latest_completed_job(s, s.preview_path) else {
+                show_status(mut s, "No completed backup found for this file.", .Warn)
+                return
+            }
+            let jids: Vec<str> = [job.id.clone()]
+            match run_delete_jobs_helper(cfg, jids.view_of()) {
+                .Ok(rep) => {
+                    if rep.deleted > 0 {
+                        s.preview_open = false
+                        load_jobs_into_state(mut s)
+                        refresh_browser_entries(mut s)
+                        show_status(mut s, "Deleted '${s.preview_title}' from Telegram & Vault.", .Ok)
+                    } else {
+                        let em = rep.last_error ?? "unknown error"
+                        show_status(mut s, "Delete failed: $em", .Danger)
+                    }
+                }
+                .Err(err) => show_status(mut s, "Delete failed: $err", .Danger)
+            }
+        }
         .EditChannel(c) => { let _ = s.channel_field.apply_change(c) }
         .EditDataDir(c) => { let _ = s.data_dir_field.apply_change(c) }
         .EditTempDir(c) => { let _ = s.temp_dir_field.apply_change(c) }
@@ -2087,6 +2233,10 @@ priv fn draw_breadcrumb_row(s: GuiState, mut v: ui.View<GuiMsg>) {
                 ui.kit.button(mut v, "watch_here", "+ Auto-Backup", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .WatchCurrentFolder)
             }
         }
+        if s.in_vault_view {
+            ui.kit.button(mut v, "vault_sync", if s.busy { "Syncing..." } else { "Sync" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestSyncVault)
+            ui.kit.button(mut v, "vault_clr", "Clear Vault", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: s.busy || s.summary.completed == 0 }, if s.dark_mode { .Dark } else { .Light }, .ClearVaultIndex)
+        }
         ui.kit.button(mut v, "add_ext", "Add Files...", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .PickFiles)
         ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .RefreshDir)
     }
@@ -2481,6 +2631,8 @@ priv fn draw_selection_bar(s: GuiState, mut v: ui.View<GuiMsg>) {
         v.space()
         ui.kit.button(mut v, "clr", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ClearSelection)
         if show_restore_primary {
+            ui.kit.button(mut v, "rm_v", "Remove", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy || restorable_count == 0 }, if s.dark_mode { .Dark } else { .Light }, .RemoveSelectedFromVault)
+            ui.kit.button(mut v, "del_tg", "Delete", ui.kit.ButtonStyle { kind: .Danger, size: .Sm, disabled: s.busy || restorable_count == 0 }, if s.dark_mode { .Dark } else { .Light }, .RequestDeleteSelectedFromTelegram)
             ui.kit.button(mut v, "rst_orig", if s.busy { "Restoring..." } else { "Restore to Original" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy || restorable_count == 0 }, if s.dark_mode { .Dark } else { .Light }, .RequestRestoreSelectedOriginal)
             ui.kit.button(mut v, "rst_dir", if s.busy { "Restoring..." } else { "Restore to Folder…" }, ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: s.busy || restorable_count == 0 }, if s.dark_mode { .Dark } else { .Light }, .RequestRestoreSelectedToFolder)
         } else {
@@ -2831,6 +2983,10 @@ priv fn draw_preview_drawer(s: GuiState, mut v: ui.View<GuiMsg>) {
             }
             if (s.preview_category is .Image) && !s.preview_local_exists && s.preview_file_id is .Some(_) {
                 ui.kit.button(mut v, "load_img", "Load Image", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .LoadCloudPreview)
+            }
+            if s.preview_file_id is .Some(_) {
+                ui.kit.button(mut v, "rm_v_pv", "Remove", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RemovePreviewFromVault)
+                ui.kit.button(mut v, "del_tg_pv", "Delete", ui.kit.ButtonStyle { kind: .Danger, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestDeletePreviewFromTelegram)
             }
             v.space()
             if s.active_stream_url is .Some(_) {
