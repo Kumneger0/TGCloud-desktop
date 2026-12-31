@@ -834,7 +834,6 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
       (state.busy ? '<span class="spin-pill"><span class="spinner"></span>' + esc(state.busy) + '</span>' : '') +
       (state.streamTitle ? '<span class="badge ok">Streaming: ' + esc(state.streamTitle) + '</span><button class="btn ghost sm" data-act="stop-stream">Stop</button>' : '') +
       '<div class="spacer"></div>' +
-      '<button class="btn sm" ' + (state.busy ? 'disabled' : '') + ' data-act="verify-settings">' + (state.busy === 'Verifying...' ? 'Working...' : 'Verify') + '</button>' +
       '<button class="btn sm ' + (watchOn ? 'active' : '') + '" data-act="open-auto">' + (watchOn ? 'Auto-Backup (On)' : 'Auto-Backup') + '</button>' +
       '<button class="btn sm" data-act="open-transfers">Transfers' + (due ? ' (' + due + ')' : '') + '</button>' +
       '<button class="btn sm" data-act="open-settings">Settings</button>' +
@@ -1158,7 +1157,6 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
             '<div style="display:flex"><button class="btn ghost sm" data-act="reset-storage">Reset Defaults</button></div></div>' : '');
       }
       foot = '<button class="btn primary sm" data-act="save-settings">Save Settings</button>' +
-        '<button class="btn sm" data-act="verify-settings">Verify</button>' +
         '<div class="spacer"></div><button class="btn ghost sm" data-act="close-drawer">Done</button>';
     }
     return '<div class="scrim" data-act="scrim"><div class="drawer" data-stop="1">' +
@@ -1394,14 +1392,6 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
         await loadBoot(); render();
       } catch (e) { toast(e.message, 'danger'); }
       return;
-    }
-    if (act === 'verify-settings') {
-      state.busy = 'Verifying...'; render();
-      try {
-        const r = await api('/api/verify', { method: 'POST' });
-        toast(r.message || 'Verified.', r.ok ? 'ok' : 'danger');
-      } catch (e) { toast(e.message, 'danger'); }
-      state.busy = ''; render(); return;
     }
   });
 

@@ -62,8 +62,6 @@ pub enum GuiMsg {
     BrowseTempDir
     ResetStorageDefaults
     DismissBanner
-    RequestVerify
-    ExecuteVerify
     RequestBackup
     ExecuteBackup
     RefreshJobs
@@ -138,8 +136,6 @@ pub struct GuiState {
     pub status_banner: str = ""
     pub status_tone: ui.kit.BadgeTone = .Neutral
     pub busy: bool = false
-    pub verified_bot: Option<str> = .None
-    pub verified_channel: Option<str> = .None
     pub path_field: ui.TextField = ui.TextField {}
     pub channel_field: ui.TextField = ui.TextField {}
     pub data_dir_field: ui.TextField = ui.TextField {}
@@ -815,50 +811,6 @@ priv fn enqueue_gui_paths(mut s: GuiState, paths: [str]) -> bool needs { std.sys
         show_status(mut s, "Queued $queued file(s) (deduplicated: $dedup, already active: $already).", .Ok)
     }
     queued > 0
-}
-
-priv fn run_verify_in_gui(
-    mut s: GuiState,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, http.Client, std.Log } {
-    s.busy = false
-    absorb_pending_secrets(mut s)
-    let cfg = build_config_from_gui(s) catch {
-        err => {
-            s.server_status = "Idle"
-            show_status(mut s, format_config_error(err), .Danger)
-            return
-        }
-    }
-    let shutdown_ms = cfg.server.shutdown_timeout_ms
-    let manager = LocalBotApiManager.new(move cfg.server)
-    defer manager.close(shutdown_ms)
-
-    let ep = manager.start() catch {
-        err => {
-            s.server_status = "Error"
-            show_status(mut s, "Local Bot API failed to start: $err", .Danger)
-            return
-        }
-    }
-    let bot = get_me(ep, cfg.bot_token, 15_000) catch {
-        err => {
-            s.server_status = "Idle"
-            show_status(mut s, "getMe failed: $err", .Danger)
-            return
-        }
-    }
-    let channel = verify_channel(ep, cfg.bot_token, bot.id, cfg.channel_id, 15_000) catch {
-        err => {
-            s.server_status = "Idle"
-            show_status(mut s, "Channel check failed: $err", .Danger)
-            return
-        }
-    }
-    let bot_name = bot.username ?? bot.first_name
-    s.verified_bot = .Some("@$bot_name (id=${bot.id})")
-    s.verified_channel = .Some("${channel.id} (${channel.bot_status})")
-    s.server_status = "Verified (stopped)"
-    show_status(mut s, "Verified @$bot_name can post to channel ${channel.id}. Local server stopped cleanly.", .Ok)
 }
 
 priv fn run_backup_in_gui(
@@ -1695,14 +1647,6 @@ pub fn handle_gui_msg(
         .DismissBanner => {
             s.show_banner = false
         }
-        .RequestVerify => {
-            if s.busy { return }
-            s.busy = true
-            s.server_status = "Verifying..."
-            show_status(mut s, "Starting Local Bot API server on 127.0.0.1 and verifying bot & channel...", .Accent)
-            cmds.after(std.time.Duration { ns: 20_000_000 }, .ExecuteVerify)
-        }
-        .ExecuteVerify => run_verify_in_gui(mut s)
         .RequestBackup => {
             if s.busy { return }
             s.busy = true
@@ -1895,15 +1839,12 @@ priv fn draw_header(s: GuiState, mut v: ui.View<GuiMsg>) {
                 ui.kit.spinner(mut v, "hdr_spin", 14.0, t.accent)
                 v.text("hdr_busy_txt", s.server_status, sub_st)
             }
-        } else if s.verified_bot is .Some(_) {
-            ui.kit.badge(mut v, "bin_badge", "Verified", .Ok, if s.dark_mode { .Dark } else { .Light })
         }
         v.space()
         if s.active_stream_title is .Some(sname) {
             ui.kit.badge(mut v, "stream_b", "Streaming: $sname", .Ok, if s.dark_mode { .Dark } else { .Light })
             ui.kit.button(mut v, "stop_stream", "Stop", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .StopActiveStream)
         }
-        ui.kit.button(mut v, "verify_btn", if s.busy { "Working..." } else { "Verify" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestVerify)
         ui.kit.button(mut v, "auto_btn", auto_label, ui.kit.ButtonStyle { kind: auto_kind, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .OpenAutoBackup)
         ui.kit.button(mut v, "transfers_btn", transfers_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .OpenTransfers)
         ui.kit.button(mut v, "settings_btn", "Settings", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .OpenSettings)
@@ -2204,13 +2145,10 @@ priv fn draw_list_row(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, entry: Brow
     let (badge_lbl, badge_tone) = sync_badge_display(entry.sync_badge)
     let size_text = if entry.is_dir { "—" } else { format_bytes(entry.size) }
     let mod_text = format_relative_time(entry.modified_ns, s.now_wall_ns)
-    let is_cloud_only = entry.sync_badge is .CloudOnly { .. }
     let row_click_msg: GuiMsg = if entry.is_dir {
         .NavigateDir(entry.path.clone())
-    } else if s.in_vault_view || is_cloud_only {
-        .OpenPreview(entry.path.clone())
     } else {
-        .ToggleSelect(entry.path.clone())
+        .OpenPreview(entry.path.clone())
     }
 
     v.col_ix(idx, ui.Box { w: .Fill, h: .Hug }) { mut v =>
@@ -2256,13 +2194,10 @@ priv fn draw_grid_card(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, entry: Bro
     } else {
         "${format_bytes(entry.size)} · ${format_relative_time(entry.modified_ns, s.now_wall_ns)}"
     }
-    let is_cloud_only = entry.sync_badge is .CloudOnly { .. }
     let body_msg: GuiMsg = if entry.is_dir {
         .NavigateDir(entry.path.clone())
-    } else if s.in_vault_view || is_cloud_only {
-        .OpenPreview(entry.path.clone())
     } else {
-        .ToggleSelect(entry.path.clone())
+        .OpenPreview(entry.path.clone())
     }
 
     v.col_ix(idx, ui.Box { w: .Fill, h: .Fixed { pt: 152.0 }, gap: 8.0, style: card_st }) { mut v =>
@@ -2786,10 +2721,6 @@ priv fn draw_settings_drawer(s: GuiState, mut v: ui.View<GuiMsg>) {
                 draw_settings_row(mut v, "tok_ov", "Override Bot Token (write-only; blank keeps current)", s.dark_mode) { mut v =>
                     ui.kit.field(mut v, "tok_f", "Bot Token override", s.bot_token_field, if s.dark_mode { .Dark } else { .Light }) { move c => .EditBotToken(move c) }
                 }
-                if s.verified_bot is .Some(b) {
-                    let ch = s.verified_channel ?? "—"
-                    v.text("ver", "Verified Bot: $b · Channel: $ch", muted)
-                }
 
                 v.col("storage_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
                     v.row("st_top", ui.Box { w: .Fill, align: .Center }) { mut v =>
@@ -2849,7 +2780,6 @@ priv fn draw_settings_drawer(s: GuiState, mut v: ui.View<GuiMsg>) {
         }
         v.row("save_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
             ui.kit.button(mut v, "apply", "Save Settings", ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .ApplySettings)
-            ui.kit.button(mut v, "verify", "Verify", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestVerify)
             v.space()
             ui.kit.button(mut v, "close", "Done", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, if s.dark_mode { .Dark } else { .Light }, .CloseSettings)
         }
@@ -3131,13 +3061,12 @@ pub fn init_demo_gui_state(dark_mode: bool, grid_mode: bool) -> GuiState {
         selected_paths: selected
         view_mode: if grid_mode { .Grid } else { .List }
         now_wall_ns: now_ns
-        show_banner: true
+        show_banner: false
         binary_ok: true
         binary_status: "Bot API 10.5"
-        server_status: "Verified (idle)"
-        status_banner: "Verified @tgcloud_demo_bot · Loopback 127.0.0.1 · Local Bot API 10.5"
+        server_status: "Idle"
+        status_banner: ""
         status_tone: .Ok
-        verified_bot: .Some("@tgcloud_demo_bot")
         api_hash_secret: std.Redacted.new("")
         bot_token_secret: std.Redacted.new("")
         jobs
