@@ -23,6 +23,7 @@ pub enum GuiMsg {
     EditPath(ui.FieldChange)
     AddManualPath
     ToggleTheme
+    ToggleSidebar
     OpenPreview(str)
     ClosePreview
     LoadCloudPreview
@@ -83,6 +84,7 @@ pub enum GuiMsg {
 /// plaintext `ui.TextField` values.
 pub struct GuiState {
     pub dark_mode: bool = true
+    pub sidebar_collapsed: bool = false
     pub places: Vec<QuickPlace> = []
     pub active_place_id: str = "home"
     pub in_vault_view: bool = false
@@ -1361,6 +1363,9 @@ pub fn handle_gui_msg(
         .ToggleTheme => {
             s.dark_mode = !s.dark_mode
         }
+        .ToggleSidebar => {
+            s.sidebar_collapsed = !s.sidebar_collapsed
+        }
         .OpenPreview(path) => {
             open_preview_for_path(mut s, path)
         }
@@ -1877,6 +1882,7 @@ priv fn draw_header(s: GuiState, mut v: ui.View<GuiMsg>) {
     let auto_kind: ui.kit.ButtonKind = if watch_active { .Primary } else { .Secondary }
 
     v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, gap: 12.0, style: bar_st }) { mut v =>
+        ui.kit.button(mut v, "sidebar_btn", if s.sidebar_collapsed { "»" } else { "«" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .ToggleSidebar)
         draw_brand_emblem(mut v, s.dark_mode)
         v.col("brand", ui.Box { gap: 1.0 }) { mut v =>
             v.text("title", "TGCloud", title_st)
@@ -1942,24 +1948,38 @@ priv fn draw_place_row(s: GuiState, mut v: ui.View<GuiMsg>, idx: u64, place: Qui
         color: .Some(if active { t.text } else { t.muted })
     })
     let target_id = place.id.clone()
-    v.row_ix(idx, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, style: row_st }) { mut v =>
+    let row_pad = if s.sidebar_collapsed { ui.Insets.xy(0.0, 6.0) } else { ui.Insets.xy(8.0, 6.0) }
+    let row_st_final = v.style(ui.Style {
+        bg: .Some(if active { t.accent.with_alpha(if s.dark_mode { 0.18 } else { 0.12 }) } else { ui.Color.clear() })
+        hover_bg: .Some(t.subtle.with_alpha(0.14))
+        radius: 7.0
+        pad: row_pad
+        border_w: if active { 1.0 } else { 0.0 }
+        border: if active { .Some(t.accent.with_alpha(0.32)) } else { .None }
+    })
+    let _ = row_st
+    let justify: ui.Justify = if s.sidebar_collapsed { .Center } else { .Start }
+    v.row_ix(idx, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify, gap: 8.0, style: row_st_final }) { mut v =>
         v.on_click(.NavigatePlace(target_id))
         v.row("pill", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center, style: pill_st }) { mut v =>
             v.text("ptxt", place_tag(place.id), pill_txt)
         }
-        v.text("lbl", place.label, lbl_st)
-        v.space()
-        if place.is_vault && s.summary.completed > 0 {
-            ui.kit.badge(mut v, "cnt", "${s.summary.completed}", .Ok, if s.dark_mode { .Dark } else { .Light })
+        if !s.sidebar_collapsed {
+            v.text("lbl", place.label, lbl_st)
+            v.space()
+            if place.is_vault && s.summary.completed > 0 {
+                ui.kit.badge(mut v, "cnt", "${s.summary.completed}", .Ok, if s.dark_mode { .Dark } else { .Light })
+            }
         }
     }
 }
 
 priv fn draw_sidebar(s: GuiState, mut v: ui.View<GuiMsg>) {
     let t = app_theme(s.dark_mode)
+    let side_pad = if s.sidebar_collapsed { ui.Insets.xy(8.0, 14.0) } else { ui.Insets.xy(12.0, 14.0) }
     let side_st = v.style(ui.Style {
         bg: .Some(t.surface)
-        pad: ui.Insets.xy(12.0, 14.0)
+        pad: side_pad
     })
     let card_st = v.style(ui.Style {
         bg: .Some(t.bg)
@@ -1975,9 +1995,12 @@ priv fn draw_sidebar(s: GuiState, mut v: ui.View<GuiMsg>) {
     let ratio: f32 = if total_jobs == 0 { 0.0 } else { s.summary.completed.to_f32() / total_jobs.to_f32() }
     let backed_up = total_completed_bytes(s.jobs.view_of())
 
-    v.col("sidebar", ui.Box { w: .Fixed { pt: 224.0 }, h: .Fill, gap: 12.0, style: side_st }) { mut v =>
+    let side_w: f32 = if s.sidebar_collapsed { 56.0 } else { 224.0 }
+    v.col("sidebar", ui.Box { w: .Fixed { pt: side_w }, h: .Fill, gap: 12.0, style: side_st }) { mut v =>
         v.col("places_sec", ui.Box { gap: 3.0 }) { mut v =>
-            ui.kit.section_heading(mut v, "h_places", "PLACES", if s.dark_mode { .Dark } else { .Light })
+            if !s.sidebar_collapsed {
+                ui.kit.section_heading(mut v, "h_places", "PLACES", if s.dark_mode { .Dark } else { .Light })
+            }
             for i in 0..s.places.len() {
                 if !s.places[i].is_vault {
                     draw_place_row(s, mut v, i, s.places[i])
@@ -1986,7 +2009,9 @@ priv fn draw_sidebar(s: GuiState, mut v: ui.View<GuiMsg>) {
         }
         ui.kit.divider_h(mut v, "side_div", if s.dark_mode { .Dark } else { .Light })
         v.col("vault_sec", ui.Box { gap: 3.0 }) { mut v =>
-            ui.kit.section_heading(mut v, "h_tg", "TELEGRAM", if s.dark_mode { .Dark } else { .Light })
+            if !s.sidebar_collapsed {
+                ui.kit.section_heading(mut v, "h_tg", "TELEGRAM", if s.dark_mode { .Dark } else { .Light })
+            }
             for i in 0..s.places.len() {
                 if s.places[i].is_vault {
                     draw_place_row(s, mut v, i, s.places[i])
@@ -1994,40 +2019,60 @@ priv fn draw_sidebar(s: GuiState, mut v: ui.View<GuiMsg>) {
             }
         }
         v.space()
-        v.col("storage_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
-            v.row("top", ui.Box { align: .Center }) { mut v =>
-                v.text("k", "Backed Up", muted_st)
-                v.space()
-                v.text("v", format_bytes(backed_up), big_st)
-            }
-            let anim = v.spring("sync_prog", ratio, motion.REFLOW)
-            ui.kit.progress_bar(mut v, "bar", anim, 0.0, if s.dark_mode { .Dark } else { .Light })
-            v.text("counts", "${s.summary.completed} synced · $due_count pending · ${s.summary.failed} failed", muted_st)
-            ui.kit.divider_h(mut v, "sd", if s.dark_mode { .Dark } else { .Light })
-            v.row("srv", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                if s.busy {
-                    ui.kit.spinner(mut v, "spin", 12.0, t.accent)
-                } else {
-                    let dot_color = if s.binary_ok {
-                        ui.Color.from_rgb(0x22c55eu32, 1.0)
-                    } else {
-                        ui.Color.from_rgb(0xef4444u32, 1.0)
-                    }
-                    let dot_st = v.style(ui.Style { bg: .Some(dot_color), corners: .Capsule })
-                    v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
-                }
-                v.text("srv_txt", "127.0.0.1 · ${s.server_status}", muted_st)
-            }
-            let auto_summary = if s.watch_status.state == "uploading" {
-                "Auto: Uploading…"
-            } else if s.watch_cfg.enabled && s.watch_status.state == "watching" {
-                "Auto: Watching · ${s.watch_cfg.targets.len()} path(s)"
-            } else if s.watch_cfg.enabled {
-                "Auto: Ready (${s.watch_cfg.targets.len()} path(s))"
+        if s.sidebar_collapsed {
+            let dot_color = if s.busy {
+                t.accent
+            } else if s.binary_ok {
+                ui.Color.from_rgb(0x22c55eu32, 1.0)
             } else {
-                "Auto: Off"
+                ui.Color.from_rgb(0xef4444u32, 1.0)
             }
-            v.text("auto_txt", auto_summary, muted_st)
+            let dot_wrap_st = v.style(ui.Style { hover_bg: .Some(t.subtle.with_alpha(0.14)), radius: 7.0 })
+            let dot_st = v.style(ui.Style { bg: .Some(dot_color), corners: .Capsule })
+            v.row("side_dot_btn", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: dot_wrap_st }) { mut v =>
+                v.on_click(.ToggleSidebar)
+                if s.busy {
+                    ui.kit.spinner(mut v, "spin_c", 12.0, t.accent)
+                } else {
+                    v.rect("dot_c", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+                }
+            }
+        } else {
+            v.col("storage_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                v.row("top", ui.Box { align: .Center }) { mut v =>
+                    v.text("k", "Backed Up", muted_st)
+                    v.space()
+                    v.text("v", format_bytes(backed_up), big_st)
+                }
+                let anim = v.spring("sync_prog", ratio, motion.REFLOW)
+                ui.kit.progress_bar(mut v, "bar", anim, 0.0, if s.dark_mode { .Dark } else { .Light })
+                v.text("counts", "${s.summary.completed} synced · $due_count pending · ${s.summary.failed} failed", muted_st)
+                ui.kit.divider_h(mut v, "sd", if s.dark_mode { .Dark } else { .Light })
+                v.row("srv", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    if s.busy {
+                        ui.kit.spinner(mut v, "spin", 12.0, t.accent)
+                    } else {
+                        let dot_color = if s.binary_ok {
+                            ui.Color.from_rgb(0x22c55eu32, 1.0)
+                        } else {
+                            ui.Color.from_rgb(0xef4444u32, 1.0)
+                        }
+                        let dot_st = v.style(ui.Style { bg: .Some(dot_color), corners: .Capsule })
+                        v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+                    }
+                    v.text("srv_txt", "127.0.0.1 · ${s.server_status}", muted_st)
+                }
+                let auto_summary = if s.watch_status.state == "uploading" {
+                    "Auto: Uploading…"
+                } else if s.watch_cfg.enabled && s.watch_status.state == "watching" {
+                    "Auto: Watching · ${s.watch_cfg.targets.len()} path(s)"
+                } else if s.watch_cfg.enabled {
+                    "Auto: Ready (${s.watch_cfg.targets.len()} path(s))"
+                } else {
+                    "Auto: Off"
+                }
+                v.text("auto_txt", auto_summary, muted_st)
+            }
         }
     }
 }
