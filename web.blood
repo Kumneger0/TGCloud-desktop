@@ -34,6 +34,7 @@ struct WebSummaryJson {
 
 @derive(Eq, Show, std.Json)
 struct WebStateJson {
+    version: str
     configured: bool
     binary_ok: bool
     home_dir: str
@@ -869,6 +870,7 @@ priv fn handle_web_request(
                 }
             }
             http.Response.json<WebStateJson>(200, WebStateJson {
+                version: APP_VERSION.clone()
                 configured: cfg_opt is .Some(_)
                 binary_ok: bin_ok
                 home_dir: home_dir.clone()
@@ -1462,6 +1464,20 @@ priv fn handle_web_request(
                 .Err(e) => json_err(500, e)
             }
         }
+        // 30: POST /api/update/check
+        30 => {
+            match run_update_check_helper() {
+                .Ok(info) => http.Response.json<UpdateInfo>(200, info)
+                .Err(e) => json_err(500, e)
+            }
+        }
+        // 31: POST /api/update/install
+        31 => {
+            match run_update_install_helper() {
+                .Ok(res) => http.Response.json<UpdateInstallResult>(200, res)
+                .Err(e) => json_err(500, e)
+            }
+        }
         _ => json_err(404, "Not found")
     }
     security_headers(resp)
@@ -1500,6 +1516,8 @@ pub layer WebApp(st_shared: std.sync.Shared<std.sync.Mutex<WebState>>): http.App
         b.add(.Post, "/api/vault/remove", 27)?
         b.add(.Post, "/api/vault/clear", 28)?
         b.add(.Post, "/api/vault/delete", 29)?
+        b.add(.Post, "/api/update/check", 30)?
+        b.add(.Post, "/api/update/install", 31)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

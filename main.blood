@@ -22,6 +22,9 @@ priv fn print_usage() needs { std.sys.Stdio } {
           tgcloud stream <job_id>     Stream a backed-up video/audio from Telegram into mpv
           tgcloud watch [run|status|add|remove|list|enable|disable|install-service|uninstall-service]
                                       Auto-backup watched files and folders on change
+          tgcloud update [--check] [--json]
+                                      Check for or install the latest TGCloud release
+          tgcloud --version           Show TGCloud version
           tgcloud --help              Show this help text
 
         Configuration (environment variables, optional .env or config.toml):
@@ -148,6 +151,49 @@ priv fn cmd_delete(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.s
         }
     }
     if failed > 0 && removed == 0 { 1 } else { 0 }
+}
+
+priv fn cmd_update(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let check_only = false
+    let as_json = false
+    for a in args {
+        if a == "--check" { check_only = true }
+        if a == "--json" { as_json = true }
+    }
+    let info = match check_for_updates() {
+        .Ok(v) => v
+        .Err(err) => {
+            std.sys.Stdio.eprintln("$err")
+            return 1
+        }
+    }
+    if check_only {
+        if as_json {
+            std.sys.Stdio.write_out("${std.json.encode(info)}\n") ?? ()
+        } else if info.update_available {
+            std.sys.Stdio.write_out("Update available: v${info.current_version} -> v${info.latest_version} (${info.asset_name})\n") ?? ()
+            std.sys.Stdio.write_out("Run 'tgcloud update' to download, verify SHA-256, and install.\n") ?? ()
+        } else {
+            std.sys.Stdio.write_out("TGCloud v${info.current_version} is up to date.\n") ?? ()
+        }
+        return 0
+    }
+    let temp_dir = (try load_app_config(.Some("config.toml"), .Some(".env"))).ok()
+        .map({ move c => c.server.temp_dir })
+        ?? (std.sys.Env.var_non_empty("TGCLOUD_TEMP_DIR") ?? default_temp_root())
+    let res = match download_and_install_update(info, temp_dir) {
+        .Ok(v) => v
+        .Err(err) => {
+            std.sys.Stdio.eprintln("$err")
+            return 1
+        }
+    }
+    if as_json {
+        std.sys.Stdio.write_out("${std.json.encode(res)}\n") ?? ()
+    } else {
+        std.sys.Stdio.write_out("${res.message}\n") ?? ()
+    }
+    0
 }
 
 priv fn cmd_status() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
@@ -983,6 +1029,11 @@ pub fn main() -> u8 {
                 print_usage()
                 0
             }
+            "--version" | "-V" | "version" => {
+                std.sys.Stdio.write_out("tgcloud v${APP_VERSION}\n") ?? ()
+                0
+            }
+            "update" => cmd_update(args.view_of()[1..])
             "status" => cmd_status()
             "verify" => cmd_verify()
             "jobs" => cmd_jobs(args.view_of()[1..])

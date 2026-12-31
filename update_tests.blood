@@ -1,0 +1,30 @@
+namespace tgcloud
+
+test "normalize_version and is_newer_version compare SemVer triplets accurately" {
+    assert normalize_version("v0.2.0") == "0.2.0"
+    assert normalize_version("  V1.2.3  ") == "1.2.3"
+    assert is_newer_version("0.2.0", "v0.2.1")
+    assert is_newer_version("0.2.0", "0.3.0")
+    assert is_newer_version("0.9.9", "1.0.0")
+    assert !is_newer_version("0.2.0", "0.2.0")
+    assert !is_newer_version("0.3.0", "0.2.9")
+    assert !is_newer_version("0.2.0", "invalid")
+    assert !is_newer_version("0.2.0", "0.2.0-rc.1")
+}
+
+test "parse_sha256sums_for extracts matching digest and ignores other assets" {
+    let h1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let h2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    let sums = "$h1  tgcloud_0.2.0_amd64.deb\n$h2 *TGCloud-v0.2.0-macos-arm64.dmg\n"
+    assert parse_sha256sums_for(sums, "tgcloud_0.2.0_amd64.deb") == .Some(h1)
+    assert parse_sha256sums_for(sums, "TGCloud-v0.2.0-macos-arm64.dmg") == .Some(h2)
+    assert parse_sha256sums_for(sums, "missing.zip") is .None
+}
+
+test "expected_release_asset_name matches packaging filenames" {
+    assert expected_release_asset_name("v0.3.0", .WindowsPortable) == "tgcloud-v0.3.0-windows-x86_64.zip"
+    assert expected_release_asset_name("0.3.0", .LinuxDeb).contains("tgcloud_0.3.0_")
+    assert expected_release_asset_name("0.3.0", .LinuxAppImage).contains("TGCloud-v0.3.0-")
+    assert expected_release_asset_name("0.3.0", .LinuxPortable).contains("tgcloud-v0.3.0-linux-")
+    assert expected_release_asset_name("0.3.0", .MacOsApp).contains("TGCloud-v0.3.0-macos-")
+}

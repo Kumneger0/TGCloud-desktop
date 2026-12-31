@@ -1,0 +1,4 @@
+namespace tgcloud
+
+/// Single source of truth for TGCloud's version (stamped from the Git tag during release builds).
+pub const APP_VERSION: str = "0.2.0"

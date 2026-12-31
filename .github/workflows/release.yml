@@ -59,7 +59,7 @@ jobs:
       next_version: ${{ steps.semver.outputs.NEXT_VERSION }}
       next_tag: ${{ steps.semver.outputs.NEXT_TAG }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -78,7 +78,7 @@ jobs:
           cat release-notes.md
 
       - name: Upload release notes
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-notes
           path: release-notes.md
@@ -87,7 +87,7 @@ jobs:
     needs: prepare
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install system build and packaging dependencies
         run: |
@@ -100,7 +100,7 @@ jobs:
 
       - name: Cache Blood toolchain
         id: blood-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.local/blood
           key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-v2
@@ -118,7 +118,7 @@ jobs:
 
       - name: Cache wgpu-native
         id: wgpu-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.local/wgpu-native
           key: wgpu-native-${{ runner.os }}-${{ runner.arch }}-${{ env.WGPU_VERSION }}
@@ -141,7 +141,7 @@ jobs:
 
       - name: Cache vendor TDLib and Local Bot API artifacts
         id: tdlib-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             vendor/telegram-bot-api
@@ -168,6 +168,9 @@ jobs:
         run: |
           export PATH="$HOME/.local/blood:$PATH"
           export BLOOD_CC="$PWD/tools/blood-cc.sh"
+          ver="${{ needs.prepare.outputs.next_version }}"
+          ver="${ver#v}"
+          printf 'namespace tgcloud\n\n/// Single source of truth for TGCloud'\''s version (stamped from the Git tag during release builds).\npub const APP_VERSION: str = "%s"\n' "$ver" > version.blood
           blood check
           blood test
           blood build tgcloud.main -o ./tgcloud
@@ -190,7 +193,7 @@ jobs:
           rm -rf /tmp/tgcloud-smoke
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tgcloud-linux-x86_64
           path: |
@@ -203,7 +206,7 @@ jobs:
     if: ${{ inputs.build_macos != false }}
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build dependencies (Homebrew)
         run: |
@@ -212,7 +215,7 @@ jobs:
 
       - name: Cache Blood toolchain
         id: blood-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.local/blood
           key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-v2
@@ -230,7 +233,7 @@ jobs:
 
       - name: Cache vendor TDLib and Local Bot API artifacts
         id: tdlib-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             vendor/telegram-bot-api
@@ -251,6 +254,9 @@ jobs:
       - name: Check, test, and build TGCloud (macOS arm64)
         run: |
           export PATH="$HOME/.local/blood:$PATH"
+          ver="${{ needs.prepare.outputs.next_version }}"
+          ver="${ver#v}"
+          printf 'namespace tgcloud\n\n/// Single source of truth for TGCloud'\''s version (stamped from the Git tag during release builds).\npub const APP_VERSION: str = "%s"\n' "$ver" > version.blood
           blood check
           blood test
           blood build tgcloud.main -o ./tgcloud
@@ -271,7 +277,7 @@ jobs:
           rm -rf "$mnt"
 
       - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tgcloud-macos-arm64
           path: dist/*.dmg
@@ -288,7 +294,7 @@ jobs:
           git config --global core.eol lf
           git config --global core.symlinks false
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install gperf and ensure LLVM/Clang 19+
         shell: pwsh
@@ -310,7 +316,7 @@ jobs:
 
       - name: Cache vcpkg OpenSSL and zlib
         id: vcpkg-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.VCPKG_INSTALLATION_ROOT }}\installed\x64-windows
           key: vcpkg-win-x64-openssl-zlib-v1
@@ -323,7 +329,7 @@ jobs:
 
       - name: Cache Blood toolchain
         id: blood-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~\blood
           key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-v2
@@ -349,7 +355,7 @@ jobs:
 
       - name: Cache vendor TDLib and Local Bot API artifacts
         id: tdlib-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             vendor/telegram-bot-api
@@ -371,6 +377,8 @@ jobs:
           $bloodExe = Get-ChildItem -Path (Join-Path $env:USERPROFILE "blood") -Recurse -Filter "blood.exe" | Select-Object -First 1
           if (-not $bloodExe) { throw "blood.exe not found" }
           $env:PATH = "$($bloodExe.DirectoryName);$PWD\vendor\tdlib\windows-x86_64\lib;$env:PATH"
+          $ver = "${{ needs.prepare.outputs.next_version }}".TrimStart('v')
+          "namespace tgcloud`n`n/// Single source of truth for TGCloud's version (stamped from the Git tag during release builds).`npub const APP_VERSION: str = `"$ver`"`n" | Set-Content -Path version.blood -NoNewline
           blood check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood test
@@ -397,7 +405,7 @@ jobs:
           Remove-Item -Recurse -Force $smoke
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tgcloud-windows-x86_64
           path: dist/*.zip
@@ -414,12 +422,12 @@ jobs:
       }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Download all platform artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -439,7 +447,7 @@ jobs:
           ls -lh
 
       - name: Download release notes
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-notes
           path: .

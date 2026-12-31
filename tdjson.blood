@@ -169,7 +169,7 @@ pub fn build_td_params_json(
     db_dir: str,
     files_dir: str,
 ) -> str {
-    "{\"@type\":\"setTdlibParameters\",\"use_test_dc\":false,\"database_directory\":${json_q(db_dir)},\"files_directory\":${json_q(files_dir)},\"database_encryption_key\":\"\",\"use_file_database\":true,\"use_chat_info_database\":false,\"use_message_database\":false,\"use_secret_chats\":false,\"api_id\":$api_id,\"api_hash\":${json_q(api_hash)},\"system_language_code\":\"en\",\"device_model\":\"TGCloud Linux\",\"system_version\":\"Linux\",\"application_version\":\"0.1.0\"}"
+    "{\"@type\":\"setTdlibParameters\",\"use_test_dc\":false,\"database_directory\":${json_q(db_dir)},\"files_directory\":${json_q(files_dir)},\"database_encryption_key\":\"\",\"use_file_database\":true,\"use_chat_info_database\":false,\"use_message_database\":false,\"use_secret_chats\":false,\"api_id\":$api_id,\"api_hash\":${json_q(api_hash)},\"system_language_code\":\"en\",\"device_model\":\"TGCloud\",\"system_version\":\"Desktop\",\"application_version\":${json_q(APP_VERSION)}}"
 }
 
 /// Builds the JSON payload for `getRemoteFile`.

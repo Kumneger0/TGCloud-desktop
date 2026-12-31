@@ -470,6 +470,7 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
     manualPath: '',
     watch: null,
     settings: null,
+    updateInfo: null,
     advancedOpen: false,
     busy: '',
     activeOpId: '',
@@ -1160,6 +1161,13 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
           '<div class="spacer"></div>' +
           '<button class="btn sm" data-act="clear-cache">Clear Cache</button>' +
           '<button class="btn ghost sm" data-act="open-data-dir">Open Data Folder</button></div></div>' +
+          '<div class="panel-card"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+          '<span class="note">Version: <strong>v' + esc((state.boot && state.boot.version) || '') + '</strong>' +
+          (state.updateInfo && state.updateInfo.update_available ? ' · <span style="color:var(--ok)">v' + esc(state.updateInfo.latest_version) + ' available</span>' : '') + '</span>' +
+          '<div class="spacer"></div>' +
+          '<button class="btn sm" ' + (state.busy ? 'disabled' : '') + ' data-act="check-updates">Check for Updates</button>' +
+          (state.updateInfo && state.updateInfo.update_available ? '<button class="btn primary sm" ' + (state.busy ? 'disabled' : '') + ' data-act="install-update">Update</button>' : '') +
+          '</div></div>' +
           '<button class="btn ghost sm" style="align-self:flex-start" data-act="toggle-adv">' + (state.advancedOpen ? 'Advanced ▾' : 'Advanced ▸') + '</button>' +
           (state.advancedOpen ? '<div class="panel-card">' +
             '<div class="field"><label>Local Port (0 = auto)</label><input id="set-port" class="input" value="' + esc(s.port || 0) + '"></div>' +
@@ -1189,11 +1197,18 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
       ? '<div class="banner ' + state.bannerTone + '"><span style="flex:1">' + esc(state.banner) + '</span>' +
         '<button class="btn ghost sm" data-act="dismiss-banner">×</button></div>' : '';
 
+    const updBanner = state.updateInfo && state.updateInfo.update_available
+      ? '<div class="banner" style="background:var(--accent-soft);border-color:rgba(59,130,246,0.32)">' +
+        '<span style="flex:1">TGCloud <strong>v' + esc(state.updateInfo.latest_version) + '</strong> is available (you have v' + esc(state.updateInfo.current_version) + ').</span>' +
+        '<button class="btn primary sm" ' + (state.busy ? 'disabled' : '') + ' data-act="install-update">Update Now</button>' +
+        '<button class="btn ghost sm" data-act="dismiss-update">×</button></div>'
+      : '';
+
     root.innerHTML = renderHeader() +
       '<div class="workspace">' + renderSidebar() +
-      '<main class="main">' + bannerHtml + renderCrumbs() + renderToolbar() + renderVaultStrip() +
+      '<main class="main">' + updBanner + bannerHtml + renderCrumbs() + renderToolbar() + renderVaultStrip() +
       renderViewport() + renderSelBar() +
-      '<div class="footer"><span>' + shownTxt + '</span><span>Loopback 127.0.0.1</span></div>' +
+      '<div class="footer"><span>' + shownTxt + '</span></div>' +
       '</main></div>' + renderDrawer();
 
     if (keepFocus) {
@@ -1409,6 +1424,26 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
       } catch (e) { toast(e.message, 'danger'); }
       return;
     }
+    if (act === 'check-updates') {
+      state.busy = 'Checking updates...'; render();
+      try {
+        const info = await api('/api/update/check', { method: 'POST' });
+        state.updateInfo = info;
+        if (info.update_available) toast('Update available: v' + info.latest_version, 'accent');
+        else toast('TGCloud v' + info.current_version + ' is up to date.', 'ok');
+      } catch (e) { toast(e.message, 'danger'); }
+      state.busy = ''; render(); return;
+    }
+    if (act === 'install-update') {
+      if (state.updateInfo && !window.confirm('Download, verify SHA-256, and install TGCloud v' + state.updateInfo.latest_version + '?')) return;
+      state.busy = 'Updating...'; render();
+      try {
+        const r = await api('/api/update/install', { method: 'POST' });
+        toast(r.message || 'Update complete.', 'ok');
+      } catch (e) { toast(e.message, 'danger'); }
+      state.busy = ''; render(); return;
+    }
+    if (act === 'dismiss-update') { state.updateInfo = null; render(); return; }
     if (act === 'clear-cache') {
       try {
         const r = await api('/api/cache/clear', { method: 'POST' });
@@ -1538,6 +1573,12 @@ input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent);
     try {
       await loadBoot();
       await loadBrowse(state.currentDir);
+      setTimeout(async () => {
+        try {
+          const info = await api('/api/update/check', { method: 'POST' });
+          if (info && info.update_available) { state.updateInfo = info; render(); }
+        } catch (_) {}
+      }, 2000);
     } catch (e) {
       document.getElementById('root').innerHTML = '<div style="padding:48px;text-align:center;color:var(--danger)">' + esc(e.message) + '</div>';
     }

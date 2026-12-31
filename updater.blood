@@ -1,0 +1,579 @@
+namespace tgcloud
+
+priv const GITHUB_REPO: str = "Kumneger0/TGCloud-desktop"
+priv const GITHUB_LATEST_API: str = "https://api.github.com/repos/Kumneger0/TGCloud-desktop/releases/latest"
+
+/// How the currently running TGCloud binary was installed.
+@derive(Copy, Eq, Show)
+pub enum InstallKind {
+    LinuxDeb
+    LinuxAppImage
+    LinuxPortable
+    MacOsApp
+    WindowsPortable
+}
+
+/// Result of checking GitHub Releases for a newer TGCloud version.
+@derive(Eq, Show, std.Json)
+pub struct UpdateInfo {
+    pub current_version: str
+    pub latest_version: str
+    pub update_available: bool
+    pub install_kind: str
+    pub asset_name: str
+    pub asset_url: str
+    pub sums_url: str
+    pub release_url: str
+}
+
+/// Result returned after downloading, verifying, and installing (or launching) an update.
+@derive(Eq, Show, std.Json)
+pub struct UpdateInstallResult {
+    pub ok: bool
+    pub installed_version: str
+    pub method: str
+    pub restart_required: bool
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct GhAsset {
+    name: str
+    browser_download_url: str
+}
+
+@derive(std.Json)
+priv struct GhRelease {
+    tag_name: str
+    html_url: str = ""
+    assets: Vec<GhAsset> = []
+}
+
+/// Strips a leading `v` or `V` prefix and whitespace from a SemVer string.
+pub fn normalize_version(raw: str) -> str {
+    let t = raw.trim()
+    if std.text.starts_with(t, "v") || std.text.starts_with(t, "V") {
+        t[1..].clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn parse_semver_triplet(raw: str) -> Option<(u64, u64, u64)> {
+    let clean = normalize_version(raw)
+    let core = match (try clean.split_once("-")).ok() {
+        .Some(p) => p.before
+        .None => clean
+    }
+    let core2 = match (try core.split_once("+")).ok() {
+        .Some(p) => p.before
+        .None => core
+    }
+    let p1 = match (try core2.split_once(".")).ok() {
+        .Some(v) => v
+        .None => return .None
+    }
+    let p2 = match (try p1.after.split_once(".")).ok() {
+        .Some(v) => v
+        .None => return .None
+    }
+    let maj = (try std.num.parse_u64(p1.before)).ok()
+    let min = (try std.num.parse_u64(p2.before)).ok()
+    let pat = (try std.num.parse_u64(p2.after)).ok()
+    match (maj, min, pat) {
+        (.Some(a), .Some(b), .Some(c)) => .Some((a, b, c))
+        _ => .None
+    }
+}
+
+/// Returns `true` when `latest` is strictly newer than `current` (comparing `MAJOR.MINOR.PATCH`).
+pub fn is_newer_version(current: str, latest: str) -> bool {
+    let cur = parse_semver_triplet(current)
+    let lat = parse_semver_triplet(latest)
+    match (cur, lat) {
+        (.Some((c0, c1, c2)), .Some((l0, l1, l2))) => {
+            if l0 != c0 { return l0 > c0 }
+            if l1 != c1 { return l1 > c1 }
+            l2 > c2
+        }
+        _ => false
+    }
+}
+
+/// Detects how the current executable is installed on the host OS.
+pub fn detect_install_kind() -> InstallKind needs { std.sys.Env, std.sys.Process } {
+    match std.os.target() {
+        .MacOs => .MacOsApp
+        .Windows => .WindowsPortable
+        _ => {
+            if std.sys.Env.var_non_empty("APPIMAGE") is .Some(_) {
+                return .LinuxAppImage
+            }
+            let exe = (try std.sys.Process.self_path()).ok() ?? ""
+            if exe == "/usr/bin/tgcloud" || std.text.starts_with(exe, "/usr/bin/") || std.text.starts_with(exe, "/usr/lib/") {
+                .LinuxDeb
+            } else {
+                .LinuxPortable
+            }
+        }
+    }
+}
+
+/// Returns a short display key for `InstallKind`.
+pub fn install_kind_key(kind: InstallKind) -> str {
+    match kind {
+        .LinuxDeb => "linux-deb"
+        .LinuxAppImage => "linux-appimage"
+        .LinuxPortable => "linux-portable"
+        .MacOsApp => "macos-dmg"
+        .WindowsPortable => "windows-zip"
+    }
+}
+
+/// Returns the expected GitHub Release asset filename for `version` and `kind`.
+pub fn expected_release_asset_name(version: str, kind: InstallKind) -> str {
+    let ver = normalize_version(version)
+    let is_arm = match std.os.host_arch_raw() {
+        .Some(.Aarch64) => true
+        _ => false
+    }
+    match kind {
+        .LinuxDeb => {
+            let da = if is_arm { "arm64" } else { "amd64" }
+            "tgcloud_${ver}_${da}.deb"
+        }
+        .LinuxAppImage => {
+            let aa = if is_arm { "aarch64" } else { "x86_64" }
+            "TGCloud-v${ver}-${aa}.AppImage"
+        }
+        .LinuxPortable => {
+            let ta = if is_arm { "aarch64" } else { "x86_64" }
+            "tgcloud-v${ver}-linux-${ta}.tar.gz"
+        }
+        .MacOsApp => {
+            let ma = if is_arm { "arm64" } else { "x86_64" }
+            "TGCloud-v${ver}-macos-${ma}.dmg"
+        }
+        .WindowsPortable => "tgcloud-v${ver}-windows-x86_64.zip"
+    }
+}
+
+/// Parses a `SHA256SUMS.txt` file and returns the lowercase 64-hex digest for `asset_name`.
+pub fn parse_sha256sums_for(sums_text: str, asset_name: str) -> Option<str> {
+    for raw_line in sums_text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let parts = match (try line.split_once(" ")).ok() {
+            .Some(v) => v
+            .None => continue
+        }
+        let hash = ascii_lower_str(parts.before.trim())
+        let fname_raw = parts.after.trim()
+        let fname = if std.text.starts_with(fname_raw, "*") {
+            fname_raw[1..].trim()
+        } else {
+            fname_raw
+        }
+        if hash.len() == 64 && fname == asset_name {
+            return .Some(hash)
+        }
+    }
+    .None
+}
+
+priv fn fetch_text_url(url: str) -> Result<str, str> needs { std.sys.Process } {
+    let ua = "TGCloud/${APP_VERSION}"
+    let cmd = match std.os.target() {
+        .Windows => std.sys.Command {
+            program: "pwsh"
+            args: [
+                "-NoProfile",
+                "-Command",
+                "(Invoke-WebRequest -UseBasicParsing -Headers @{'User-Agent'='$ua';'Accept'='application/vnd.github+json'} -Uri '$url').Content",
+            ]
+            cwd: ""
+            env: .None
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 20_000_000_000
+            raw_win_args: .None
+        }
+        _ => std.sys.Command {
+            program: "curl"
+            args: ["-fsSL", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: $ua", url.clone()]
+            cwd: ""
+            env: .None
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 20_000_000_000
+            raw_win_args: .None
+        }
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => return .Err("Failed to check GitHub Releases: ${output.stderr.trim()}")
+        std.sys.IoError { kind, .. } => return .Err("Failed to invoke download tool: $kind")
+    }
+    .Ok(out.stdout)
+}
+
+priv fn download_file_to(url: str, dest_path: str) -> Result<(), str> needs { std.sys.Process } {
+    let ua = "TGCloud/${APP_VERSION}"
+    let cmd = match std.os.target() {
+        .Windows => std.sys.Command {
+            program: "pwsh"
+            args: [
+                "-NoProfile",
+                "-Command",
+                "Invoke-WebRequest -UseBasicParsing -Headers @{'User-Agent'='$ua'} -Uri '$url' -OutFile '$dest_path'",
+            ]
+            cwd: ""
+            env: .None
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 180_000_000_000
+            raw_win_args: .None
+        }
+        _ => std.sys.Command {
+            program: "curl"
+            args: ["-fsSL", "-H", "User-Agent: $ua", "-o", dest_path.clone(), url.clone()]
+            cwd: ""
+            env: .None
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 180_000_000_000
+            raw_win_args: .None
+        }
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => return .Err("Download failed: ${output.stderr.trim()}")
+        std.sys.IoError { kind, .. } => return .Err("Failed to run download tool: $kind")
+    }
+    .Ok(())
+}
+
+/// Checks GitHub Releases for a newer version of TGCloud matching this OS and install type.
+pub fn check_for_updates() -> Result<UpdateInfo, str> needs { std.sys.Env, std.sys.Process } {
+    let raw = fetch_text_url(GITHUB_LATEST_API)?
+    let rel = std.json.decode<GhRelease>(raw) catch {
+        std.json.Bad { .. } => return .Err("GitHub Releases returned unexpected JSON.")
+    }
+    let latest = normalize_version(rel.tag_name)
+    let kind = detect_install_kind()
+    let want_asset = expected_release_asset_name(latest, kind)
+    let fallback_url = "https://github.com/$GITHUB_REPO/releases/tag/${rel.tag_name}"
+    let release_url = if rel.html_url.is_empty() { fallback_url } else { rel.html_url }
+    let asset_url = ""
+    let sums_url = ""
+    for a in rel.assets {
+        if a.name == want_asset {
+            asset_url = a.browser_download_url.clone()
+        } else if a.name == "SHA256SUMS.txt" {
+            sums_url = a.browser_download_url.clone()
+        }
+    }
+    let update_available = is_newer_version(APP_VERSION, latest)
+    .Ok(UpdateInfo {
+        current_version: APP_VERSION.clone()
+        latest_version: latest
+        update_available
+        install_kind: install_kind_key(kind)
+        asset_name: want_asset
+        asset_url
+        sums_url
+        release_url
+    })
+}
+
+priv fn spawn_detached_opts() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: false
+        detached: true
+    }
+}
+
+priv fn sh_single_quote(s: str) -> str {
+    let escaped = s.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+/// Verifies `file_path` matches `expected_hex` using streaming SHA-256 (zero full-file buffering).
+pub fn verify_downloaded_sha256(file_path: str, expected_hex: str) -> Result<(), str> needs { std.sys.Fs } {
+    let fp = fingerprint_file(file_path) catch {
+        BotApiError.FileNotFound { path } => return .Err("Downloaded file missing: $path")
+        BotApiError.Io { message } => return .Err(message)
+        BotApiError.FileTooLarge { path, .. } => return .Err("Downloaded file unexpectedly large: $path")
+        _ => return .Err("Failed to hash downloaded update.")
+    }
+    let got = ascii_lower_str(fp.sha256_hex)
+    let want = ascii_lower_str(expected_hex)
+    if got != want {
+        return .Err("SHA-256 mismatch! Expected $want but got $got — aborting update.")
+    }
+    .Ok(())
+}
+
+/// Downloads the latest matching release asset, verifies its SHA-256 against `SHA256SUMS.txt`,
+/// and installs it using the platform-appropriate mechanism.
+pub fn download_and_install_update(
+    info: UpdateInfo,
+    temp_dir: str,
+) -> Result<UpdateInstallResult, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !info.update_available {
+        return .Ok(UpdateInstallResult {
+            ok: true
+            installed_version: info.current_version.clone()
+            method: "none"
+            restart_required: false
+            message: "Already up to date (v${info.current_version})."
+        })
+    }
+    if info.asset_url.is_empty() || info.sums_url.is_empty() {
+        return .Err("Release v${info.latest_version} is missing ${info.asset_name} or SHA256SUMS.txt.")
+    }
+    let stamp = "${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let work_dir = std.path.join(temp_dir, "update-$stamp")
+    std.sys.Fs.make_dir_all(work_dir) catch {
+        std.sys.IoError { kind, .. } => return .Err("Failed to create update directory: $kind")
+    }
+    let asset_path = std.path.join(work_dir, info.asset_name)
+    let sums_path = std.path.join(work_dir, "SHA256SUMS.txt")
+    download_file_to(info.sums_url, sums_path)?
+    let sums_text = std.sys.Fs.read_text(sums_path) catch {
+        std.sys.IoError { kind, .. } => return .Err("Failed to read SHA256SUMS.txt: $kind")
+        std.Malformed { .. } => return .Err("SHA256SUMS.txt is not valid UTF-8.")
+    }
+    let .Some(expected_hash) = parse_sha256sums_for(sums_text, info.asset_name) else {
+        return .Err("SHA256SUMS.txt has no entry for ${info.asset_name}.")
+    }
+    download_file_to(info.asset_url, asset_path)?
+    verify_downloaded_sha256(asset_path, expected_hash)?
+
+    let kind = detect_install_kind()
+    match kind {
+        .LinuxDeb => {
+            let cmd = std.sys.Command {
+                program: "pkexec"
+                args: ["dpkg", "-i", asset_path.clone()]
+                cwd: ""
+                env: .None
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 180_000_000_000
+                raw_win_args: .None
+            }
+            let _ = std.sys.Process.run(cmd) catch {
+                std.sys.Nonzero { output } => return .Err("Install failed: ${output.stderr.trim()}")
+                std.sys.IoError { kind: ik, .. } => return .Err("pkexec unavailable ($ik). Install manually: sudo dpkg -i $asset_path")
+            }
+            // Restart background watcher service if active so it picks up the new binary.
+            let _ = std.sys.Process.run(std.sys.Command {
+                program: "systemctl"
+                args: ["--user", "try-restart", "tgcloud-watch.service"]
+                cwd: ""
+                env: .None
+                stdout: .Null
+                stderr: .Null
+                timeout_ns: 15_000_000_000
+                raw_win_args: .None
+            }) catch {
+                std.sys.Nonzero { output } => output
+                std.sys.IoError { .. } => {
+                    return .Ok(UpdateInstallResult {
+                        ok: true
+                        installed_version: info.latest_version.clone()
+                        method: "pkexec-dpkg"
+                        restart_required: true
+                        message: "Updated to v${info.latest_version}. Restart TGCloud to use the new version."
+                    })
+                }
+            }
+            .Ok(UpdateInstallResult {
+                ok: true
+                installed_version: info.latest_version.clone()
+                method: "pkexec-dpkg"
+                restart_required: true
+                message: "Updated to v${info.latest_version}. Restart TGCloud to use the new version."
+            })
+        }
+        .LinuxAppImage => {
+            let .Some(target_path) = std.sys.Env.var_non_empty("APPIMAGE") else {
+                return .Err("APPIMAGE path is not set; downloaded verified update to $asset_path")
+            }
+            let tmp_dest = "$target_path.new"
+            let _ = std.sys.Fs.copy_file(asset_path, tmp_dest) catch {
+                std.sys.IoError { kind: ik, .. } => return .Err("Failed to copy AppImage: $ik")
+            }
+            let _ = std.sys.Process.run(std.sys.Command {
+                program: "chmod"
+                args: ["+x", tmp_dest.clone()]
+                cwd: ""
+                env: .None
+                stdout: .Null
+                stderr: .Null
+                timeout_ns: 10_000_000_000
+                raw_win_args: .None
+            }) catch {
+                std.sys.Nonzero { .. } => return .Err("Failed to make AppImage executable.")
+                std.sys.IoError { kind: ik, .. } => return .Err("Failed to run chmod: $ik")
+            }
+            std.sys.Fs.rename(tmp_dest, target_path) catch {
+                std.sys.IoError { kind: ik, .. } => return .Err("Failed to replace AppImage: $ik")
+            }
+            .Ok(UpdateInstallResult {
+                ok: true
+                installed_version: info.latest_version.clone()
+                method: "appimage-replace"
+                restart_required: true
+                message: "Updated AppImage to v${info.latest_version}. Restart TGCloud to use the new version."
+            })
+        }
+        .LinuxPortable => {
+            let exe = std.sys.Process.self_path() catch {
+                std.sys.IoError { kind: ik, .. } => return .Err("Cannot locate current executable: $ik")
+            }
+            let exe_dir = parent_dir_of(exe) ?? "."
+            let extract_dir = std.path.join(work_dir, "extracted")
+            std.sys.Fs.make_dir_all(extract_dir) catch {
+                std.sys.IoError { kind: ik, .. } => return .Err("Failed to create extract dir: $ik")
+            }
+            let _ = std.sys.Process.run(std.sys.Command {
+                program: "tar"
+                args: ["-xzf", asset_path.clone(), "-C", extract_dir.clone(), "--strip-components=1"]
+                cwd: ""
+                env: .None
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 60_000_000_000
+                raw_win_args: .None
+            }) catch {
+                std.sys.Nonzero { output } => return .Err("Extract failed: ${output.stderr.trim()}")
+                std.sys.IoError { kind: ik, .. } => return .Err("Failed to run tar: $ik")
+            }
+            let script = "sleep 1; cp -rf ${sh_single_quote(extract_dir)}/. ${sh_single_quote(exe_dir)}/ && systemctl --user try-restart tgcloud-watch.service 2>/dev/null || true; rm -rf ${sh_single_quote(work_dir)}"
+            let child = std.sys.spawn_io(std.sys.Command {
+                program: "sh"
+                args: ["-c", script]
+                cwd: ""
+                env: .None
+                stdout: .Null
+                stderr: .Null
+                timeout_ns: 0
+                raw_win_args: .None
+            }, spawn_detached_opts()) catch {
+                std.sys.IoError { kind: ik, .. } => return .Err("Verified update ready in $extract_dir (spawn failed: $ik)")
+            }
+            let _ = detach_child_pid(move child)
+            .Ok(UpdateInstallResult {
+                ok: true
+                installed_version: info.latest_version.clone()
+                method: "portable-swap"
+                restart_required: true
+                message: "Verified v${info.latest_version}. Close TGCloud and wait a moment — files will update automatically."
+            })
+        }
+        .MacOsApp => {
+            let pid = std.sys.Process.pid()
+            let script = "while kill -0 $pid 2>/dev/null; do sleep 0.3; done; mnt=$$(mktemp -d); hdiutil attach -nobrowse -quiet -mountpoint \"$$mnt\" ${sh_single_quote(asset_path)} && rm -rf /Applications/TGCloud.app && cp -R \"$$mnt/TGCloud.app\" /Applications/TGCloud.app && hdiutil detach -quiet \"$$mnt\" && open /Applications/TGCloud.app && rm -rf ${sh_single_quote(work_dir)}"
+            let child = std.sys.spawn_io(std.sys.Command {
+                program: "sh"
+                args: ["-c", script]
+                cwd: ""
+                env: .None
+                stdout: .Null
+                stderr: .Null
+                timeout_ns: 0
+                raw_win_args: .None
+            }, spawn_detached_opts()) catch {
+                std.sys.IoError { kind: ik, .. } => return .Err("Verified .dmg saved at $asset_path (spawn failed: $ik)")
+            }
+            let _ = detach_child_pid(move child)
+            .Ok(UpdateInstallResult {
+                ok: true
+                installed_version: info.latest_version.clone()
+                method: "macos-dmg-swap"
+                restart_required: true
+                message: "Verified v${info.latest_version}. Quit TGCloud to finish installing into Applications and relaunch."
+            })
+        }
+        .WindowsPortable => {
+            let exe = std.sys.Process.self_path() catch {
+                std.sys.IoError { kind: ik, .. } => return .Err("Cannot locate tgcloud.exe: $ik")
+            }
+            let exe_dir = parent_dir_of(exe) ?? "."
+            let pid = std.sys.Process.pid()
+            let ps_script = "while (Get-Process -Id $pid -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 300 }; $$ex = Join-Path '$work_dir' 'extracted'; Expand-Archive -Path '$asset_path' -DestinationPath $$ex -Force; $$src = Get-ChildItem -Path $$ex -Directory | Select-Object -First 1; Copy-Item -Path (Join-Path $$src.FullName '*') -Destination '$exe_dir' -Recurse -Force; Start-Process (Join-Path '$exe_dir' 'tgcloud.exe'); Remove-Item -Recurse -Force '$work_dir'"
+            let child = std.sys.spawn_io(std.sys.Command {
+                program: "pwsh"
+                args: ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script]
+                cwd: ""
+                env: .None
+                stdout: .Null
+                stderr: .Null
+                timeout_ns: 0
+                raw_win_args: .None
+            }, spawn_detached_opts()) catch {
+                std.sys.IoError { kind: ik, .. } => return .Err("Verified .zip saved at $asset_path (spawn failed: $ik)")
+            }
+            let _ = detach_child_pid(move child)
+            .Ok(UpdateInstallResult {
+                ok: true
+                installed_version: info.latest_version.clone()
+                method: "windows-zip-swap"
+                restart_required: true
+                message: "Verified v${info.latest_version}. Close TGCloud to finish installing and relaunch."
+            })
+        }
+    }
+}
+
+/// Runs `<self_exe> update --check --json` for non-blocking UI update checks.
+pub fn run_update_check_helper() -> Result<UpdateInfo, str> needs { std.sys.Process } {
+    let self_exe = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to locate tgcloud executable: $kind")
+    }
+    let out = std.sys.Process.run(std.sys.Command {
+        program: self_exe
+        args: ["update", "--check", "--json"]
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 25_000_000_000
+        raw_win_args: .None
+    }) catch {
+        std.sys.Nonzero { output } => return .Err(output.stderr.trim())
+        std.sys.IoError { kind, .. } => return .Err("update check failed: $kind")
+    }
+    let info = std.json.decode<UpdateInfo>(out.stdout.trim()) catch {
+        std.json.Bad { .. } => return .Err("invalid update check response")
+    }
+    .Ok(info)
+}
+
+/// Runs `<self_exe> update --json` to download, verify, and install the latest release.
+pub fn run_update_install_helper() -> Result<UpdateInstallResult, str> needs { std.sys.Process } {
+    let self_exe = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to locate tgcloud executable: $kind")
+    }
+    let out = std.sys.Process.run(std.sys.Command {
+        program: self_exe
+        args: ["update", "--json"]
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 240_000_000_000
+        raw_win_args: .None
+    }) catch {
+        std.sys.Nonzero { output } => return .Err(output.stderr.trim())
+        std.sys.IoError { kind, .. } => return .Err("update install failed: $kind")
+    }
+    let res = std.json.decode<UpdateInstallResult>(out.stdout.trim()) catch {
+        std.json.Bad { .. } => return .Err("invalid update install response")
+    }
+    .Ok(res)
+}

@@ -61,6 +61,11 @@ pub enum GuiMsg {
     BrowseDataDir
     BrowseTempDir
     ResetStorageDefaults
+    RequestCheckUpdates
+    ExecuteCheckUpdates
+    RequestInstallUpdate
+    ExecuteInstallUpdate
+    DismissUpdateBanner
     DismissBanner
     RequestBackup
     ExecuteBackup
@@ -115,6 +120,9 @@ pub struct GuiState {
     pub settings_open: bool = false
     pub advanced_settings_open: bool = false
     pub cache_size_bytes: u64 = 0
+    pub update_info: Option<UpdateInfo> = .None
+    pub update_checked_on_start: bool = false
+    pub update_banner_dismissed: bool = false
     pub watch_cfg_path: str = ""
     pub watch_cfg: AutoBackupConfig = default_auto_backup_config()
     pub watch_status: WatchDaemonStatus = WatchDaemonStatus {}
@@ -1574,6 +1582,13 @@ pub fn handle_gui_msg(
         }
         .PollDaemonStatus => {
             if s.busy { return }
+            if !s.update_checked_on_start {
+                s.update_checked_on_start = true
+                if run_update_check_helper() is .Ok(info) && info.update_available {
+                    s.update_info = .Some(info)
+                    s.update_banner_dismissed = false
+                }
+            }
             s.watch_status = read_watch_daemon_status(s.data_dir_field.value.trim())
             s.watch_service_state = query_systemd_service_state()
             if !s.state_file.is_empty() {
@@ -1652,6 +1667,49 @@ pub fn handle_gui_msg(
             s.state_file = std.path.join(def_data, "backup-jobs.json")
             s.cache_size_bytes = measure_dir_bytes(def_temp, 6)
             show_status(mut s, "Storage defaults restored. Click Save Settings to persist.", .Accent)
+        }
+        .RequestCheckUpdates => {
+            if s.busy { return }
+            s.busy = true
+            s.server_status = "Checking updates..."
+            show_status(mut s, "Checking GitHub Releases for updates...", .Accent)
+            cmds.after(std.time.Duration { ns: 20_000_000 }, .ExecuteCheckUpdates)
+        }
+        .ExecuteCheckUpdates => {
+            s.busy = false
+            s.server_status = "Idle"
+            match run_update_check_helper() {
+                .Ok(info) => {
+                    if info.update_available {
+                        s.update_banner_dismissed = false
+                        s.show_banner = false
+                        s.update_info = .Some(info)
+                    } else {
+                        let cur = info.current_version.clone()
+                        s.update_info = .Some(info)
+                        show_status(mut s, "TGCloud v$cur is up to date.", .Ok)
+                    }
+                }
+                .Err(err) => show_status(mut s, "Update check failed: $err", .Danger)
+            }
+        }
+        .DismissUpdateBanner => {
+            s.update_banner_dismissed = true
+        }
+        .RequestInstallUpdate => {
+            if s.busy { return }
+            s.busy = true
+            s.server_status = "Updating..."
+            show_status(mut s, "Downloading, verifying SHA-256, and installing update...", .Accent)
+            cmds.after(std.time.Duration { ns: 20_000_000 }, .ExecuteInstallUpdate)
+        }
+        .ExecuteInstallUpdate => {
+            s.busy = false
+            s.server_status = "Idle"
+            match run_update_install_helper() {
+                .Ok(res) => show_status(mut s, res.message, .Ok)
+                .Err(err) => show_status(mut s, "Update failed: $err", .Danger)
+            }
         }
         .DismissBanner => {
             s.show_banner = false
@@ -1872,7 +1930,7 @@ pub fn handle_gui_msg(
             s.cache_size_bytes = measure_dir_bytes(td, 6)
             load_jobs_into_state(mut s)
             refresh_browser_entries(mut s)
-            show_status(mut s, "Settings saved privately (0600) to $cfg_path (secrets redacted).", .Ok)
+            show_status(mut s, "Settings saved.", .Ok)
         }
     }
 }
@@ -2161,6 +2219,28 @@ priv fn draw_sidebar(s: GuiState, mut v: ui.View<GuiMsg>) {
                 v.text("auto_txt", auto_summary, muted_st)
             }
         }
+    }
+}
+
+priv fn draw_update_banner(s: GuiState, mut v: ui.View<GuiMsg>) {
+    if s.update_banner_dismissed { return }
+    let .Some(info) = s.update_info else { return }
+    if !info.update_available { return }
+    let t = app_theme(s.dark_mode)
+    let st = v.style(ui.Style {
+        bg: .Some(t.accent.with_alpha(if s.dark_mode { 0.16 } else { 0.10 }))
+        border_w: 1.0
+        border: .Some(t.accent.with_alpha(0.36))
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let txt_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(t.text) })
+    v.row("upd_banner", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: st }) { mut v =>
+        ui.kit.badge(mut v, "upd_tag", "UPDATE", .Accent, if s.dark_mode { .Dark } else { .Light })
+        v.text("upd_msg", "TGCloud v${info.latest_version} is available (you have v${info.current_version}).", txt_st)
+        v.space()
+        ui.kit.button(mut v, "upd_now", if s.busy { "Updating..." } else { "Update Now" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestInstallUpdate)
+        ui.kit.button(mut v, "upd_dismiss", "×", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, if s.dark_mode { .Dark } else { .Light }, .DismissUpdateBanner)
     }
 }
 
@@ -2927,7 +3007,24 @@ priv fn draw_settings_drawer(s: GuiState, mut v: ui.View<GuiMsg>) {
                         }
                     }
                 }
-                v.text("note", "Saved privately (0600) to ~/.config/tgcloud/config.toml.", muted)
+                v.col("ver_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                    v.row("ver_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                        let ver_label = match s.update_info {
+                            .Some(info) => if info.update_available {
+                                "v$APP_VERSION · v${info.latest_version} available"
+                            } else {
+                                "v$APP_VERSION (up to date)"
+                            }
+                            .None => "v$APP_VERSION"
+                        }
+                        v.text("ver_txt", "Version: $ver_label", muted)
+                        v.space()
+                        ui.kit.button(mut v, "chk_upd", "Check for Updates", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestCheckUpdates)
+                        if s.update_info is .Some(info) && info.update_available {
+                            ui.kit.button(mut v, "do_upd", "Update", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: s.busy }, if s.dark_mode { .Dark } else { .Light }, .RequestInstallUpdate)
+                        }
+                    }
+                }
             }
         }
         v.row("save_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
@@ -3011,6 +3108,7 @@ pub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
                 draw_sidebar(s, mut v)
                 ui.kit.divider_v(mut v, "side_vdiv", if s.dark_mode { .Dark } else { .Light })
                 v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                    draw_update_banner(s, mut v)
                     draw_status_strip(s, mut v)
                     draw_breadcrumb_row(s, mut v)
                     draw_toolbar(s, mut v)
@@ -3026,7 +3124,6 @@ pub fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
                         }
                         v.text("cnt", foot_cnt, foot_st)
                         v.space()
-                        v.text("spec", "Bot API 10.5 · TDLib Range Stream · Loopback 127.0.0.1", foot_st)
                     }
                 }
             }
