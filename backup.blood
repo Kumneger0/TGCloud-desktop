@@ -48,7 +48,17 @@ pub fn run_pending_uploads_on_endpoint(
 
     for i in 0..due_ids.len() {
         let job_id = due_ids[i].clone()
-        let job = store.job_by_id(job_id)?
+        store.reload()?
+        let job_opt: Option<BackupJob> = try {
+            .Some(store.job_by_id(job_id)?)
+        } catch {
+            StateError.JobNotFound { .. } => .None
+            err => fail err
+        }
+        let .Some(job) = job_opt else { continue }
+        if !(job.status is .Queued || job.status is .RetryPending) {
+            continue
+        }
 
         // Re-fingerprint right before upload to detect changes or deletions after enqueue.
         let current_fp = fingerprint_file(job.source_path) catch {
@@ -105,7 +115,17 @@ pub fn run_pending_uploads_on_endpoint(
             )
             match outcome {
                 .Ok(doc) => {
-                    store.mark_completed(job_id, doc)?
+                    store.reload()?
+                    let still_there = try {
+                        let _ = store.job_by_id(job_id)?
+                        true
+                    } catch {
+                        StateError.JobNotFound { .. } => false
+                        err => fail err
+                    }
+                    if still_there {
+                        store.mark_completed(job_id, doc)?
+                    }
                     report.completed += 1
                     break
                 }
@@ -165,7 +185,19 @@ pub fn run_due_uploads_on_running_manager(
 
     for i in 0..due_ids.len() {
         let job_id = due_ids[i].clone()
-        let job = store.job_by_id(job_id)?
+        // Reload from disk so jobs removed by Clear Queue / × in another process are skipped
+        // instead of being overwritten back by a stale in-memory snapshot.
+        store.reload()?
+        let job_opt: Option<BackupJob> = try {
+            .Some(store.job_by_id(job_id)?)
+        } catch {
+            StateError.JobNotFound { .. } => .None
+            err => fail err
+        }
+        let .Some(job) = job_opt else { continue }
+        if !(job.status is .Queued || job.status is .RetryPending) {
+            continue
+        }
         let was_running = manager.is_running()
         let active_ep = manager.restart_if_needed()?
         if !was_running {
@@ -224,7 +256,17 @@ pub fn run_due_uploads_on_running_manager(
             )
             match outcome {
                 .Ok(doc) => {
-                    store.mark_completed(job_id, doc)?
+                    store.reload()?
+                    let still_there = try {
+                        let _ = store.job_by_id(job_id)?
+                        true
+                    } catch {
+                        StateError.JobNotFound { .. } => false
+                        err => fail err
+                    }
+                    if still_there {
+                        store.mark_completed(job_id, doc)?
+                    }
                     report.completed += 1
                     break
                 }
