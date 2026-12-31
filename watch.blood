@@ -170,12 +170,12 @@ pub fn is_path_inside(path: str, dir: str) -> bool {
     if tdir.is_empty() || tpath.is_empty() {
         return false
     }
-    let norm_dir = std.path.normalize(tdir)
-    let norm_path = std.path.normalize(tpath)
-    if norm_dir == "/" {
-        return std.text.starts_with(norm_path, "/")
+    let nd = canonical_sep(std.path.normalize(tdir.replace("\\", "/")))
+    let np = canonical_sep(std.path.normalize(tpath.replace("\\", "/")))
+    if nd == "/" {
+        return std.text.starts_with(np, "/")
     }
-    norm_path == norm_dir || std.text.starts_with(norm_path, "$norm_dir/")
+    np == nd || std.text.starts_with(np, "$nd/")
 }
 
 priv fn is_system_watch_root(norm: str) -> bool {
