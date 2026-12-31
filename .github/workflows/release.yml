@@ -367,12 +367,16 @@ jobs:
       - name: Check, test, and build TGCloud (Windows x86_64)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $bloodExe = Get-ChildItem -Path (Join-Path $env:USERPROFILE "blood") -Recurse -Filter "blood.exe" | Select-Object -First 1
           if (-not $bloodExe) { throw "blood.exe not found" }
           $env:PATH = "$($bloodExe.DirectoryName);$PWD\vendor\tdlib\windows-x86_64\lib;$env:PATH"
           blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood build tgcloud.main -o tgcloud.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package portable .zip
         shell: pwsh

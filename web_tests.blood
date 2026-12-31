@@ -27,10 +27,13 @@ test "web UI serves HTML without token and rejects unauthorized or cross-host AP
             let bad_origin = http.call(.Get, "/api/state", "Host: 127.0.0.1:43210\r\nOrigin: https://evil.example\r\nX-TGCloud-Token: $token\r\n")
             assert bad_origin.status == 403
 
-            let browse_ok = http.call(.Get, "/api/browse?path=${td.path()}", "Host: 127.0.0.1:43210\r\nX-TGCloud-Token: $token\r\n")
+            let td_q = td.path().replace("%", "%25").replace("\\", "%5C").replace(" ", "%20").replace(":", "%3A")
+            let sample_q = sample.replace("%", "%25").replace("\\", "%5C").replace(" ", "%20").replace(":", "%3A")
+
+            let browse_ok = http.call(.Get, "/api/browse?path=$td_q", "Host: 127.0.0.1:43210\r\nX-TGCloud-Token: $token\r\n")
             assert browse_ok.status == 200
 
-            let range_ok = http.call(.Get, "/api/file?path=$sample&t=$token", "Host: 127.0.0.1:43210\r\nRange: bytes=0-9\r\n")
+            let range_ok = http.call(.Get, "/api/file?path=$sample_q&t=$token", "Host: 127.0.0.1:43210\r\nRange: bytes=0-9\r\n")
             assert range_ok.status == 206
 
             let outside = http.call(.Get, "/api/file?path=/etc/passwd&t=$token", "Host: 127.0.0.1:43210\r\n")

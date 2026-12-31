@@ -186,7 +186,7 @@ priv fn is_system_watch_root(norm: str) -> bool {
             let lower = ascii_lower_str(norm).replace("\\", "/")
             if lower.len() == 2 && lower.byte(1) == ':' { return true }
             if lower.len() == 3 && lower.byte(1) == ':' && lower.byte(2) == '/' { return true }
-            if lower.len() >= 3 && lower.byte(1) == ':' && lower.byte(2) == '/' && lower[3..] == "windows" {
+            if lower.len() >= 3 && lower.byte(1) == ':' && lower.byte(2) == '/' && (lower[3..] == "windows" || lower[3..] == "tmp") {
                 return true
             }
             false

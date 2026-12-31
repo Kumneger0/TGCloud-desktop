@@ -353,6 +353,10 @@ priv fn contains_str(items: [str], needle: str) -> bool {
     false
 }
 
+priv fn canonical_sep(path: str) -> str {
+    trim_trailing_slashes(path.replace("\\", "/"))
+}
+
 /// Computes the inline sync badge for a file path by checking the newest matching job.
 pub fn compute_file_sync_badge(
     path: str,
@@ -364,9 +368,10 @@ pub fn compute_file_sync_badge(
     if n == 0 {
         return .Local
     }
+    let want = canonical_sep(path)
     for offset in 0..n {
         let j = jobs[n - 1 - offset]
-        if j.source_path != path { continue }
+        if canonical_sep(j.source_path) != want { continue }
         match j.status {
             .Completed => {
                 let same_size = j.file_size == size
@@ -386,13 +391,14 @@ pub fn compute_file_sync_badge(
 
 /// Counts unique completed backup paths located under `folder_path`.
 pub fn count_synced_in_folder(folder_path: str, jobs: [BackupJob]) -> u64 {
-    let clean = trim_trailing_slashes(folder_path)
+    let clean = canonical_sep(folder_path)
     let prefix = if clean == "/" { "/" } else { "$clean/" }
     let seen: Vec<str> = []
     for j in jobs {
         if !(j.status is .Completed) { continue }
-        if std.text.starts_with(j.source_path, prefix) && !contains_str(seen.view_of(), j.source_path) {
-            seen.push(j.source_path.clone())
+        let jp = canonical_sep(j.source_path)
+        if std.text.starts_with(jp, prefix) && !contains_str(seen.view_of(), jp) {
+            seen.push(jp)
         }
     }
     seen.len()
@@ -452,7 +458,7 @@ pub fn list_directory(
         }
     }
     let q_lower = ascii_lower_str(query.trim())
-    let clean_dir = trim_trailing_slashes(dir_path)
+    let clean_dir = canonical_sep(dir_path)
     let seen_paths: Vec<str> = []
     let entries: Vec<BrowserEntry> = []
     for entry in raw_entries {
@@ -461,7 +467,7 @@ pub fn list_directory(
         if !q_lower.is_empty() && !ascii_lower_str(entry.name).contains(q_lower) { continue }
 
         let full_path = std.path.join(dir_path, entry.name)
-        seen_paths.push(full_path.clone())
+        seen_paths.push(canonical_sep(full_path))
         let st_opt = (try std.sys.Fs.stat(full_path)).ok()
         let (is_dir, size, modified_ns) = match st_opt {
             .Some(st) => (st.kind is .Dir, st.len, st.modified.ns)
@@ -492,9 +498,10 @@ pub fn list_directory(
             let j = jobs[n_jobs - 1 - offset]
             if !(j.status is .Completed) { continue }
             let parent_opt = parent_dir_of(j.source_path)
-            if !(parent_opt is .Some(p)) || trim_trailing_slashes(p) != clean_dir { continue }
-            if contains_str(seen_paths.view_of(), j.source_path) { continue }
-            seen_paths.push(j.source_path.clone())
+            if !(parent_opt is .Some(p)) || canonical_sep(p) != clean_dir { continue }
+            let j_canon = canonical_sep(j.source_path)
+            if contains_str(seen_paths.view_of(), j_canon) { continue }
+            seen_paths.push(j_canon)
             let is_hidden = std.text.starts_with(j.file_name, ".")
             if !show_hidden && is_hidden { continue }
             if !q_lower.is_empty() && !ascii_lower_str(j.file_name).contains(q_lower) { continue }
